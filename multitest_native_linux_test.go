@@ -29,12 +29,13 @@ func TestCatalogDiskProfilesMeasureAndCleanUp(t *testing.T) {
 			Profile: profile, TargetBytes: 64 << 20, WriteCap: 10 * time.Second, PhaseDur: 120 * time.Millisecond,
 		})
 		var output strings.Builder
-		if err := writeCatalogDisk(&output, result, profile); err != nil {
+		var view reportCard
+		if err := writeCatalogDisk(&output, result, profile, &view); err != nil {
 			t.Fatalf("profile %d did not measure the disk: %v\n%s", profile, err, output.String())
 		}
 		switch profile {
 		case disk.MixedProfile:
-			if len(result.Mixed) != 4 {
+			if len(result.Mixed) != 4 || len(view.tables) != 1 || len(view.tables[0].rows) != 8 {
 				t.Fatalf("expected four mixed block sizes: got %d", len(result.Mixed))
 			}
 			for i, size := range []int{4096, 65536, 524288, 1048576} {
@@ -44,7 +45,7 @@ func TestCatalogDiskProfilesMeasureAndCleanUp(t *testing.T) {
 				}
 			}
 		case disk.SequentialWriteProfile:
-			if len(result.WriteRuns) != 3 || !strings.Contains(output.String(), "Средняя скорость") {
+			if len(result.WriteRuns) != 3 || len(view.tables) != 1 || len(view.tables[0].rows) != 3 || !strings.Contains(output.String(), "Средняя скорость") {
 				t.Fatalf("missing three writes or the mean: %s", output.String())
 			}
 		}
@@ -104,13 +105,20 @@ func TestCatalogBenchmarkMeasuresDiskAndLoopbackNetwork(t *testing.T) {
 			Speed: &netbench.SpeedOptions{Streams: 1, Duration: 500 * time.Millisecond, MaxBytes: 1 << 20},
 		},
 	}
-	output, err := runCatalogBenchmark(t.Context(), dir, nil, plan)
+	var view reportCard
+	output, err := runCatalogBenchmark(t.Context(), dir, nil, plan, &view)
 	if err != nil {
 		t.Fatalf("native benchmark failed: %v\n%s", err, output)
 	}
 	for _, field := range []string{"Средняя скорость", "loopback", "HTTP(S)"} {
 		if !strings.Contains(output, field) {
 			t.Errorf("benchmark output is missing %q: %s", field, output)
+		}
+	}
+	shown := strings.Join(view.render(textDisplay{width: 80, panels: true}, 80), "\n")
+	for _, field := range []string{"Средняя запись", "loopback", "Последовательная запись с синхронизацией"} {
+		if !strings.Contains(shown, field) {
+			t.Errorf("benchmark card is missing %q: %s", field, shown)
 		}
 	}
 }
@@ -120,12 +128,12 @@ func TestCatalogGeoReportsTiesAndDNSBLCountsOnlyReplies(t *testing.T) {
 	n := writeCatalogGeo(&output, []ipcheck.Geo{
 		{Source: "a", Country: "DE"}, {Source: "b", Country: "PL"},
 		{Source: "c", Country: "DE", Error: "тайм-аут"},
-	})
+	}, nil, "Геобазы")
 	if n != 2 || !strings.Contains(output.String(), "нет единого ответа") || !strings.Contains(output.String(), "DE 1 · PL 1") {
 		t.Fatalf("ambiguous location was misreported: %s", output.String())
 	}
 	output.Reset()
-	if n := writeCatalogDNSBL(&output, &ipcheck.DNSBL{Checked: 4, Errors: 4, Refused: []string{"bad.example"}}); n != 0 {
+	if n := writeCatalogDNSBL(&output, &ipcheck.DNSBL{Checked: 4, Errors: 4, Refused: []string{"bad.example"}}, nil); n != 0 {
 		t.Fatalf("DNSBL failures counted as replies: %s", output.String())
 	}
 }

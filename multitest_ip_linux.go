@@ -14,12 +14,12 @@ import (
 	"github.com/shhapka/vps-lens/internal/tested/ipcheck"
 )
 
-func checkCatalogIPRegion(ctx context.Context, _ catalogOptions, update progressUpdate) (string, error) {
-	return catalogIPServices(ctx, update, true)
+func checkCatalogIPRegion(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
+	return catalogIPServices(ctx, update, true, options.view)
 }
 
-func checkCatalogIPAccess(ctx context.Context, _ catalogOptions, update progressUpdate) (string, error) {
-	return catalogIPServices(ctx, update, false)
+func checkCatalogIPAccess(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
+	return catalogIPServices(ctx, update, false, options.view)
 }
 
 type catalogIPObservation struct {
@@ -30,7 +30,7 @@ type catalogIPObservation struct {
 	services []ipcheck.Service
 }
 
-func catalogIPServices(ctx context.Context, update progressUpdate, includeGeo bool) (string, error) {
+func catalogIPServices(ctx context.Context, update progressUpdate, includeGeo bool, view *reportCard) (string, error) {
 	update.phase("Публичные IPv4 и IPv6")
 	addresses := checkBothIPFamilies(ctx, &ipv4Endpoint, &ipv6Endpoint)
 	if ctx.Err() != nil {
@@ -71,15 +71,19 @@ func catalogIPServices(ctx context.Context, update progressUpdate, includeGeo bo
 	for _, result := range observations {
 		if result.address == "" {
 			fmt.Fprintln(&output, result.family+" · "+result.problem)
+			if view != nil {
+				view.rows = append(view.rows, reportField{result.family, "Адрес не получен · " + result.problem})
+			}
 			continue
 		}
 		fmt.Fprintln(&output, result.family+" · "+result.address)
+		view.addMetrics(reportField{result.family, result.address})
 		if includeGeo {
-			if writeCatalogGeo(&output, result.geo) > 0 {
+			if writeCatalogGeo(&output, result.geo, view, result.family+" · Геобазы") > 0 {
 				observed = true
 			}
 		}
-		replies, regions := writeCatalogServices(&output, result.services)
+		replies, regions := writeCatalogServices(&output, result.services, view, result.family+" · Сервисы")
 		if (!includeGeo && replies > 0) || regions > 0 {
 			observed = true
 		}
@@ -97,7 +101,7 @@ func catalogIPServices(ctx context.Context, update progressUpdate, includeGeo bo
 	return output.String(), nil
 }
 
-func writeCatalogGeo(output *strings.Builder, rows []ipcheck.Geo) int {
+func writeCatalogGeo(output *strings.Builder, rows []ipcheck.Geo, view *reportCard, title string) int {
 	country, votes, mismatch := ipcheck.Consensus(rows)
 	total := 0
 	var countries []string
@@ -109,24 +113,28 @@ func writeCatalogGeo(output *strings.Builder, rows []ipcheck.Geo) int {
 			tied = true
 		}
 	}
-	if total == 0 {
-		fmt.Fprintln(output, "  Регион по геобазам · нет результата")
-	} else if tied {
-		fmt.Fprintln(output, "  Регион по геобазам · нет единого ответа")
-	} else {
-		fmt.Fprintf(output, "  Регион по геобазам · %s · %d из %d ответивших баз\n", country, votes[country], total)
+	summary := "Регион по геобазам · нет результата"
+	if tied {
+		summary = "Регион по геобазам · нет единого ответа"
+	} else if total > 0 {
+		summary = fmt.Sprintf("Регион по геобазам · %s · %d из %d ответивших баз", country, votes[country], total)
 	}
+	fmt.Fprintln(output, "  "+summary)
+	table := reportTable{title: title, headers: []string{"Источник", "Страна", "Город", "ASN", "Сведения"}, note: summary}
 	if mismatch {
 		slices.Sort(countries)
 		for i, code := range countries {
 			countries[i] = fmt.Sprintf("%s %d", code, votes[code])
 		}
-		fmt.Fprintln(output, "  Ответы баз · "+strings.Join(countries, " · "))
+		disagreement := "Ответы баз · " + strings.Join(countries, " · ")
+		fmt.Fprintln(output, "  "+disagreement)
+		table.note += "  •  " + disagreement
 	}
 	for _, row := range rows {
 		fmt.Fprintf(output, "  %s · ", row.Source)
 		if row.Error != "" {
 			fmt.Fprintln(output, row.Error)
+			table.addRow(reportSpan{text: row.Source}, reportSpan{}, reportSpan{}, reportSpan{}, reportSpan{row.Error, ansiPartial})
 			continue
 		}
 		var details []string
@@ -135,44 +143,63 @@ func writeCatalogGeo(output *strings.Builder, rows []ipcheck.Geo) int {
 				details = append(details, value)
 			}
 		}
+		asn := ""
 		if row.ASN > 0 {
-			details = append(details, fmt.Sprintf("AS%d", row.ASN))
+			asn = fmt.Sprintf("AS%d", row.ASN)
+			details = append(details, asn)
 		}
+		var flags []string
 		for _, flag := range []struct {
 			label string
 			value *bool
 		}{{"хостинг", row.Hosting}, {"прокси", row.Proxy}, {"VPN", row.VPN}, {"Tor", row.Tor}, {"жалобы", row.Abuser}} {
 			if flag.value != nil && *flag.value {
-				details = append(details, flag.label)
+				flags = append(flags, flag.label)
 			}
 		}
 		if row.Type != "" && row.Type != "hosting" && row.Type != "datacenter" {
-			details = append(details, row.Type)
+			flags = append(flags, row.Type)
 		} else if (row.Type == "hosting" || row.Type == "datacenter") && (row.Hosting == nil || !*row.Hosting) {
-			details = append(details, "хостинг")
+			flags = append(flags, "хостинг")
 		}
+		details = append(details, flags...)
 		if len(details) == 0 {
 			details = append(details, "сведений нет")
 		}
 		fmt.Fprintln(output, strings.Join(details, " · "))
+		if row.Org != "" {
+			flags = append([]string{row.Org}, flags...)
+		}
+		table.addPlainRow(row.Source, row.Country, row.City, asn, strings.Join(flags, " · "))
 	}
+	view.addTable(table)
 	return total
 }
 
-func writeCatalogServices(output *strings.Builder, services []ipcheck.Service) (replies, regions int) {
+func writeCatalogServices(output *strings.Builder, services []ipcheck.Service, view *reportCard, title string) (replies, regions int) {
 	fmt.Fprintln(output, "  Сервисы")
+	table := reportTable{title: title, headers: []string{"Сервис", "Статус", "Регион", "Подробности"}}
 	for _, service := range services {
 		status := "ошибка запроса"
+		tone := ansiError
 		switch service.Status {
 		case "ok":
 			status = "ответ получен"
+			tone = ansiSuccess
+			if strings.Contains(service.Detail, "HTTP 403") {
+				tone = ansiPartial
+			}
 		case "blocked":
 			status = "доступ ограничен"
 		case "unsupported":
 			status = "регион не поддерживается"
+			tone = ansiPartial
 		case "captcha":
 			status = "проверка защиты сайта"
+			tone = ansiPartial
 		}
+		table.addRow(reportSpan{text: service.Name}, reportSpan{status, tone},
+			reportSpan{service.Region, ansiMeasure}, reportSpan{service.Detail, ansiTrack})
 		if service.Status != "" && service.Status != "error" {
 			replies++
 		}
@@ -185,10 +212,12 @@ func writeCatalogServices(output *strings.Builder, services []ipcheck.Service) (
 		}
 		fmt.Fprintf(output, "  %s · %s\n", service.Name, status)
 	}
+	table.note = fmt.Sprintf("Ответили %d из %d · регион сообщили %d", replies, len(services), regions)
+	view.addTable(table)
 	return replies, regions
 }
 
-func checkCatalogIPQuality(ctx context.Context, _ catalogOptions, update progressUpdate) (string, error) {
+func checkCatalogIPQuality(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
 	update.phase("Публичные адреса, геобазы и репутация")
 	result := ipcheck.Run(ctx, ipcheck.Options{Full: true, DPI: "off", SkipServices: true})
 	var output strings.Builder
@@ -204,9 +233,11 @@ func checkCatalogIPQuality(ctx context.Context, _ catalogOptions, update progres
 	}
 	if result.IPv4 != "" {
 		fmt.Fprintln(&output, "IPv4 · "+result.IPv4)
+		options.view.addMetrics(reportField{"IPv4", result.IPv4})
 	}
 	if result.IPv6 != "" {
 		fmt.Fprintln(&output, "IPv6 · "+result.IPv6)
+		options.view.addMetrics(reportField{"IPv6", result.IPv6})
 	}
 	var identity []string
 	if result.ASN > 0 {
@@ -221,22 +252,33 @@ func checkCatalogIPQuality(ctx context.Context, _ catalogOptions, update progres
 	identity = append(identity, result.Flags...)
 	if len(identity) > 0 {
 		fmt.Fprintln(&output, "Сеть · "+strings.Join(identity, " · "))
+		if options.view != nil {
+			options.view.rows = append(options.view.rows, reportField{"Сеть", strings.Join(identity, " · ")})
+		}
 	}
 	if result.RDNS != "" {
 		fmt.Fprintln(&output, "PTR · "+result.RDNS)
+		if options.view != nil {
+			options.view.rows = append(options.view.rows, reportField{"PTR", result.RDNS})
+		}
 	}
 	fmt.Fprintf(&output, "\nРепутация адреса %s\n", primary)
-	geoReplies := writeCatalogGeo(&output, result.Geo)
-	dnsblReplies := writeCatalogDNSBL(&output, result.DNSBL)
-	reputationReply := writeCatalogDTIH(&output, result.DTIH)
+	geoReplies := writeCatalogGeo(&output, result.Geo, options.view, "Геобазы · "+primary)
+	dnsblReplies := writeCatalogDNSBL(&output, result.DNSBL, options.view)
+	reputationReply := writeCatalogDTIH(&output, result.DTIH, options.view)
 	hasEvidence := geoReplies > 0 || dnsblReplies > 0 || reputationReply
 	if hasEvidence {
 		fmt.Fprintf(&output, "\nОценка VPS Lens · %d/100\n", result.Score)
+		options.view.addMetrics(reportField{"Репутация VPS Lens", fmt.Sprintf("%d / 100", result.Score)})
+		penalties := reportTable{title: "Что повлияло на оценку", headers: []string{"Баллы", "Причина"}, right: map[int]bool{0: true}}
 		for _, penalty := range ipcheck.Penalties(result) {
 			fmt.Fprintf(&output, "  −%d · %s\n", penalty.Points, penalty.Text)
+			penalties.addRow(reportSpan{fmt.Sprintf("−%d", penalty.Points), ansiPartial}, reportSpan{text: penalty.Text})
 		}
+		options.view.addTable(penalties)
 	} else {
 		fmt.Fprintln(&output, "\nОценка VPS Lens · недостаточно данных")
+		options.view.addMetrics(reportField{"Репутация VPS Lens", "недостаточно данных"})
 	}
 	if ctx.Err() != nil {
 		return output.String(), ctx.Err()
@@ -247,7 +289,7 @@ func checkCatalogIPQuality(ctx context.Context, _ catalogOptions, update progres
 		network = "tcp6"
 	}
 	fmt.Fprintln(&output, "\nИсходящий SMTP · TCP 25")
-	writeCatalogSMTP(ctx, &output, network)
+	writeCatalogSMTP(ctx, &output, network, options.view)
 	if ctx.Err() != nil {
 		return output.String(), ctx.Err()
 	}
@@ -257,50 +299,75 @@ func checkCatalogIPQuality(ctx context.Context, _ catalogOptions, update progres
 	return output.String(), nil
 }
 
-func writeCatalogDNSBL(output *strings.Builder, result *ipcheck.DNSBL) int {
+func writeCatalogDNSBL(output *strings.Builder, result *ipcheck.DNSBL, view *reportCard) int {
+	table := reportTable{title: "DNSBL IPv4", headers: []string{"Зона", "Результат"}}
 	if result == nil {
 		fmt.Fprintln(output, "DNSBL IPv4 · нет замера")
+		table.addRow(reportSpan{text: "IPv4"}, reportSpan{"Нет замера", ansiPartial})
+		view.addTable(table)
 		return 0
 	}
 	answered := max(0, result.Checked-result.Errors)
-	fmt.Fprintf(output, "DNSBL IPv4 · ответили %d · совпадений %d · ошибок %d · отказов %d\n",
+	table.note = fmt.Sprintf("Ответили %d · совпадений %d · ошибок %d · отказов %d",
 		answered, len(result.Listed), result.Errors, len(result.Refused))
+	fmt.Fprintln(output, "DNSBL IPv4 · "+strings.ToLower(table.note))
 	for _, hit := range result.Listed {
 		fmt.Fprintf(output, "  %s · %s\n", hit.Zone, hit.Answer)
+		table.addRow(reportSpan{text: hit.Zone}, reportSpan{hit.Answer, ansiError})
 	}
 	if len(result.Refused) > 0 {
 		fmt.Fprintln(output, "  Отказали · "+strings.Join(result.Refused, ", "))
+		table.addRow(reportSpan{text: "Отказали"}, reportSpan{strings.Join(result.Refused, ", "), ansiPartial})
 	}
+	if len(table.rows) == 0 {
+		if answered == 0 {
+			table.addRow(reportSpan{text: "Проверка"}, reportSpan{"Нет ответов", ansiPartial})
+		} else {
+			table.addRow(reportSpan{text: "Совпадения"}, reportSpan{"0", ansiSuccess})
+		}
+	}
+	view.addTable(table)
 	return answered
 }
 
-func writeCatalogDTIH(output *strings.Builder, result *ipcheck.DTIH) bool {
+func writeCatalogDTIH(output *strings.Builder, result *ipcheck.DTIH, view *reportCard) bool {
+	table := reportTable{title: "Kinetio DTIH", headers: []string{"Область", "Результат"}}
 	if result == nil {
 		fmt.Fprintln(output, "Kinetio DTIH · нет данных")
+		table.addRow(reportSpan{text: "Репутация"}, reportSpan{"Нет данных", ansiPartial})
+		view.addTable(table)
 		return false
 	}
 	if result.Error != "" {
 		fmt.Fprintln(output, "Kinetio DTIH · "+result.Error)
+		table.addRow(reportSpan{text: "Репутация"}, reportSpan{result.Error, ansiError})
+		view.addTable(table)
 		return false
 	}
 	fmt.Fprintf(output, "Kinetio DTIH · записей проверено %d\n", result.TotalEntries)
+	table.note = fmt.Sprintf("Проверено записей %d", result.TotalEntries)
 	if result.Listed {
 		fmt.Fprintln(output, "  Адрес в списке · "+result.MatchNetwork)
+		table.addRow(reportSpan{text: "Адрес"}, reportSpan{"В списке · " + result.MatchNetwork, ansiError})
 	} else {
 		fmt.Fprintln(output, "  Адрес · совпадений 0")
+		table.addRow(reportSpan{text: "Адрес"}, reportSpan{"Совпадений 0", ansiSuccess})
 	}
 	if result.Subnet24 != "" {
 		fmt.Fprintf(output, "  %s · совпадений %d\n", result.Subnet24, result.Subnet24Hits)
+		table.addPlainRow(result.Subnet24, fmt.Sprintf("Совпадений %d", result.Subnet24Hits))
 	}
 	if result.ASNPrefixes > 0 {
 		fmt.Fprintf(output, "  AS%d · совпадений %d из %d префиксов\n", result.ASN, result.ASNHits, result.ASNPrefixes)
+		table.addPlainRow(fmt.Sprintf("AS%d", result.ASN), fmt.Sprintf("Совпадений %d из %d префиксов", result.ASNHits, result.ASNPrefixes))
 	}
+	view.addTable(table)
 	return result.TotalEntries > 0
 }
 
-func writeCatalogSMTP(ctx context.Context, output *strings.Builder, network string) {
+func writeCatalogSMTP(ctx context.Context, output *strings.Builder, network string, view *reportCard) {
 	domains := [...]string{"gmail.com", "outlook.com"}
-	rows := [len(domains)]string{}
+	rows := [len(domains)]reportSpan{}
 	var wg sync.WaitGroup
 	for i, domain := range domains {
 		wg.Go(func() {
@@ -308,20 +375,23 @@ func writeCatalogSMTP(ctx context.Context, output *strings.Builder, network stri
 		})
 	}
 	wg.Wait()
-	for _, row := range rows {
-		fmt.Fprintln(output, "  "+row)
+	table := reportTable{title: "Исходящий SMTP · TCP 25", headers: []string{"Домен", "Результат"}}
+	for i, row := range rows {
+		fmt.Fprintln(output, "  "+domains[i]+" · "+row.text)
+		table.addRow(reportSpan{text: domains[i]}, row)
 	}
+	view.addTable(table)
 }
 
-func catalogSMTPProbe(ctx context.Context, domain, network string) string {
+func catalogSMTPProbe(ctx context.Context, domain, network string) reportSpan {
 	query, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	mail, err := net.DefaultResolver.LookupMX(query, domain)
 	if err != nil {
-		return domain + " · DNS MX · " + errorMessage(err)
+		return reportSpan{"DNS MX · " + errorMessage(err), ansiError}
 	}
 	if len(mail) == 0 || mail[0].Host == "." {
-		return domain + " · нет MX-записи"
+		return reportSpan{"нет MX-записи", ansiPartial}
 	}
 	// Either of the first two MX hosts can confirm reachability for the chosen IP family.
 	var failures []string
@@ -332,10 +402,10 @@ func catalogSMTPProbe(ctx context.Context, domain, network string) string {
 		conn, err := dialer.DialContext(query, network, net.JoinHostPort(name, "25"))
 		if err == nil {
 			conn.Close()
-			return fmt.Sprintf("%s · %s · TCP доступен · %.1f мс", domain, name, milliseconds(time.Since(start)))
+			return reportSpan{fmt.Sprintf("%s · TCP доступен · %.1f мс", name, milliseconds(time.Since(start))), ansiSuccess}
 		}
 		failures = append(failures, errorMessage(err))
 	}
 	failures = slices.Compact(failures)
-	return domain + " · " + strings.Join(failures, " · ")
+	return reportSpan{strings.Join(failures, " · "), ansiError}
 }

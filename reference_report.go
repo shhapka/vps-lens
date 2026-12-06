@@ -22,30 +22,40 @@ func attachReferenceTables(r report, cards *[4]reportCard) {
 				}
 			}
 		}
-		cards[0].benchmarks = (&testedreport.Report{CPU: bench}).Tables()
+		if bench.ScoreSingle > 0 {
+			cards[0].metrics = append(cards[0].metrics, reportField{"1 поток", fmt.Sprintf("%.0f баллов", bench.ScoreSingle)})
+		}
+		if bench.ScoreMulti > 0 {
+			cards[0].metrics = append(cards[0].metrics, reportField{"Все vCPU", fmt.Sprintf("%.0f баллов", bench.ScoreMulti)})
+		}
+		cards[0].addBenchmarks((&testedreport.Report{CPU: bench}).Tables()...)
 	}
 	if bench := r.Disk.Benchmark; bench != nil {
 		cards[1].rows = []reportField{{"Режим доступа", bench.Mode}}
+		if cards[1].chart.title != "" {
+			cards[1].chart.title = "Последовательное чтение и запись"
+		}
 		if r.Disk.Read == nil && r.Disk.Write != nil {
 			cards[1].caption = "Последовательная запись"
 		}
-		cards[1].benchmarks = (&testedreport.Report{Disk: bench}).Tables()
+		cards[1].addBenchmarks((&testedreport.Report{Disk: bench}).Tables()...)
 	}
 	if bench := r.Network.Benchmark; bench != nil {
 		cards[2].rows = nil
 		if bench.BestDL > 0 {
-			cards[2].metric, cards[2].caption = fmt.Sprintf("%.1f Мбит/с", bench.BestDL), "Наибольшая скорость загрузки"
+			cards[2].metric, cards[2].caption = "", ""
+			cards[2].metrics = append(cards[2].metrics, reportField{"Лучшая загрузка", fmt.Sprintf("%.1f Мбит/с", bench.BestDL)})
 		}
 		if bench.BestUL > 0 {
-			cards[2].rows = append(cards[2].rows, reportField{"Наибольшая отдача", fmt.Sprintf("%.1f Мбит/с", bench.BestUL)})
+			cards[2].metrics = append(cards[2].metrics, reportField{"Лучшая отдача", fmt.Sprintf("%.1f Мбит/с", bench.BestUL)})
 		}
 		if r.Network.Target != "" {
 			cards[2].rows = append(cards[2].rows, reportField{"Точка для оценки", r.Network.Target})
 		}
-		cards[2].benchmarks = (&testedreport.Report{Net: bench}).Tables()
+		cards[2].addBenchmarks((&testedreport.Report{Net: bench}).Tables()...)
 	}
 	if bench := r.IP.Benchmark; bench != nil {
-		cards[3].benchmarks = (&testedreport.Report{IP: bench}).Tables()
+		cards[3].addBenchmarks((&testedreport.Report{IP: bench}).Tables()...)
 	}
 }
 
@@ -60,91 +70,32 @@ func referenceSystemCard(info *sysinfo.Info) reportCard {
 	if info.DiskBytes > 0 {
 		card.rows = append(card.rows, reportField{"Корневой диск", fmt.Sprintf("%.1f ГиБ · свободно %.1f ГиБ", float64(info.DiskBytes)/(1<<30), float64(info.DiskFree)/(1<<30))})
 	}
-	card.benchmarks = (&testedreport.Report{System: info}).Tables()
+	card.addBenchmarks((&testedreport.Report{System: info}).Tables()...)
 	return card
 }
 
 func referenceMonitorCard(result report) reportCard {
 	card := reportCard{title: "Мониторинг CPU и сети", problem: result.MonitoringError}
 	if result.Monitoring != nil {
-		card.benchmarks = (&testedreport.Report{Long: result.Monitoring}).Tables()
+		card.addBenchmarks((&testedreport.Report{Long: result.Monitoring}).Tables()...)
 	}
 	return card
 }
 
-func benchmarkTableLines(table testedreport.Table, width int) []reportLine {
-	if len(table.Rows) == 0 {
-		return nil
-	}
-	var lines []reportLine
-	add := func(text, tone string) {
-		for _, row := range wrapCells(text, width) {
-			lines = append(lines, reportLine{{text: row, tone: tone}})
-		}
-	}
-	add(benchmarkTableTitle(table.Title), ansiTitle)
-
-	columns := make([]int, len(table.Headers))
-	measure := func(row []string) {
-		for i, value := range row {
-			if i >= len(columns) {
-				columns = append(columns, make([]int, i-len(columns)+1)...)
-			}
-			columns[i] = max(columns[i], cellWidth(value))
-		}
-	}
-	measure(table.Headers)
-	for _, row := range table.Rows {
-		measure(row)
-	}
-	needed := max(0, len(columns)-1) * 2
-	for _, size := range columns {
-		needed += size
-	}
-	if needed <= width {
-		rowText := func(row []string) string {
-			values := make([]string, len(row))
-			for i, value := range row {
-				fill := strings.Repeat(" ", max(0, columns[i]-cellWidth(value)))
-				if table.Right[i] {
-					values[i] = fill + value
-				} else {
-					values[i] = value + fill
-				}
-			}
-			return strings.TrimRight(strings.Join(values, "  "), " ")
-		}
-		if len(table.Headers) != 0 {
-			add(rowText(table.Headers), ansiTrack)
-		}
-		for _, row := range table.Rows {
-			add(rowText(row), "")
-		}
-	} else {
-		for _, row := range table.Rows {
-			var cells []string
-			for i, value := range row {
-				if value == "" {
-					continue
-				}
-				if i > 0 && i < len(table.Headers) && table.Headers[i] != "" {
-					value = table.Headers[i] + " " + value
-				}
-				cells = append(cells, value)
-			}
-			add(strings.Join(cells, " · "), "")
-		}
-	}
-	if table.Note != "" {
-		add(table.Note, "")
-	}
-	return lines
-}
-
 func benchmarkTableTitle(title string) string {
+	if threads, ok := strings.CutPrefix(title, "CPU · "); ok {
+		if count, numeric := strings.CutSuffix(threads, " threads"); numeric {
+			return "Нагрузка CPU · " + count + " vCPU"
+		}
+	}
 	for _, prefix := range []struct{ from, to string }{
+		{"Network · TCP RTT", "Задержка до зеркал · TCP RTT"},
+		{"Network · throughput & latency under load", "Скорость и задержка под нагрузкой"},
+		{"IP · identity", "Адреса и сеть"},
+		{"IP · geolocation databases", "Геобазы"},
+		{"IP · how services see this IP", "Регионы и доступность сервисов"},
 		{"CPU sustained", "Длительная нагрузка CPU"}, {"CPU · frequency", "Частота CPU"},
-		{"System", "Характеристики"}, {"Network", "Сеть"}, {"Disk", "Диск"}, {"Long", "Мониторинг"},
+		{"System", "Характеристики"}, {"Network", "Сеть"}, {"Disk", "Диск"}, {"Long run", "Мониторинг"},
 	} {
 		if strings.HasPrefix(title, prefix.from) {
 			return prefix.to + strings.TrimPrefix(title, prefix.from)

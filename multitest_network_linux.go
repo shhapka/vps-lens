@@ -31,11 +31,25 @@ var russianSpeedMirrors = [...][2]catalogSpeedMirror{
 	{{"Тюмень", "tumst.st.mtsws.net", 3333}, {"Воронеж", "voronezh-speedtest.corbina.net", 5201}},
 }
 
-func checkRussianIPerf(ctx context.Context, _ catalogOptions, update progressUpdate) (string, error) {
+func checkRussianIPerf(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
 	if err := requireCatalogTools("iperf3"); err != nil {
 		return "", err
 	}
 	var report strings.Builder
+	table := reportTable{
+		title: "Замеры по городам", headers: []string{"Город", "Зеркало", "↓ Мбит/с", "↑ Мбит/с", "TCP RTT"},
+		right: map[int]bool{2: true, 3: true, 4: true},
+	}
+	var bestDown, bestUp catalogThroughput
+	defer func() {
+		if bestDown > 0 {
+			options.view.addMetrics(reportField{"Лучшая загрузка", fmt.Sprintf("%.1f Мбит/с", bestDown)})
+		}
+		if bestUp > 0 {
+			options.view.addMetrics(reportField{"Лучшая отдача", fmt.Sprintf("%.1f Мбит/с", bestUp)})
+		}
+		options.view.addTable(table)
+	}()
 	successes := 0
 	for _, alternatives := range russianSpeedMirrors {
 		for _, mirror := range alternatives {
@@ -49,16 +63,23 @@ func checkRussianIPerf(ctx context.Context, _ catalogOptions, update progressUpd
 			upload, uploadErr := measureCatalogIPerf(ctx, mirror, false)
 			fmt.Fprintln(&report, "  Загрузка · "+download.speedText(downloadErr))
 			fmt.Fprintln(&report, "  Отдача    · "+upload.speedText(uploadErr))
-			if downloadErr == nil || uploadErr == nil {
-				address := net.JoinHostPort(mirror.host, strconv.Itoa(mirror.port))
+			address := net.JoinHostPort(mirror.host, strconv.Itoa(mirror.port))
+			rttCell := "—"
+			success := downloadErr == nil || uploadErr == nil
+			if success {
 				if rtt, err := netbench.TCPPing(ctx, address, 2*time.Second); err == nil {
 					fmt.Fprintf(&report, "  TCP RTT   · %.1f мс\n", rtt)
+					rttCell = fmt.Sprintf("%.1f мс", rtt)
 				}
-				fmt.Fprintln(&report)
 				successes++
+			}
+			bestDown, bestUp = max(bestDown, download), max(bestUp, upload)
+			table.addRow(reportSpan{text: mirror.city}, reportSpan{address, ansiTrack},
+				download.tableCell(downloadErr), upload.tableCell(uploadErr), reportSpan{rttCell, ansiMeasure})
+			fmt.Fprintln(&report)
+			if success {
 				break
 			}
-			fmt.Fprintln(&report)
 		}
 	}
 	if ctx.Err() != nil {
@@ -77,6 +98,13 @@ func (throughput catalogThroughput) speedText(err error) string {
 		return "нет замера · " + errorMessage(err)
 	}
 	return fmt.Sprintf("%.1f Мбит/с", throughput)
+}
+
+func (throughput catalogThroughput) tableCell(err error) reportSpan {
+	if err != nil {
+		return reportSpan{errorMessage(err), ansiPartial}
+	}
+	return reportSpan{fmt.Sprintf("%.1f", throughput), ansiMeasure}
 }
 
 func measureCatalogIPerf(ctx context.Context, mirror catalogSpeedMirror, reverse bool) (catalogThroughput, error) {
@@ -118,13 +146,21 @@ var filteringSites = [...]string{
 	"ooni.org", "torproject.org", "proton.me", "github.com",
 }
 
-func checkWebsiteFiltering(ctx context.Context, _ catalogOptions, update progressUpdate) (string, error) {
+func checkWebsiteFiltering(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
 	update.phase("DNS, HTTP и HTTPS")
-	output, _ := catalogWebsiteChecks(ctx, filteringSites[:])
+	output, replies, table := catalogWebsiteChecks(ctx, filteringSites[:])
+	options.view.addMetrics(reportField{"Ответы HTTP(S)", fmt.Sprintf("%d из %d", replies, len(filteringSites))})
+	options.view.addTable(table)
 	return output, ctx.Err()
 }
 
-func catalogWebsiteChecks(ctx context.Context, sites []string) (string, int) {
+type catalogWebsiteReading struct {
+	site, dnsError      string
+	http, https         string
+	httpCode, httpsCode int
+}
+
+func catalogWebsiteChecks(ctx context.Context, sites []string) (string, int, reportTable) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	defer transport.CloseIdleConnections()
@@ -135,11 +171,7 @@ func catalogWebsiteChecks(ctx context.Context, sites []string) (string, int) {
 			return http.ErrUseLastResponse
 		},
 	}
-	type reading struct {
-		line    string
-		replied bool
-	}
-	output := make([]reading, len(sites))
+	output := make([]catalogWebsiteReading, len(sites))
 	parallel := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for i, site := range sites {
@@ -150,48 +182,75 @@ func catalogWebsiteChecks(ctx context.Context, sites []string) (string, int) {
 			case <-ctx.Done():
 				return
 			}
-			output[i].line, output[i].replied = filterSite(ctx, client, site)
+			output[i] = filterSite(ctx, client, site)
 		})
 	}
 	wg.Wait()
-	const notes = "Ошибки DNS, TLS и коды HTTP показывают симптомы доступности. HTTP 403 может быть ответом защиты сайта.\n\n"
+	const notes = "HTTP 403 может быть ответом защиты сайта."
+	table := reportTable{
+		title: "Ответы сайтов", headers: []string{"Сайт", "DNS", "HTTP", "HTTPS"}, note: notes,
+	}
 	lines := make([]string, 0, len(output))
 	answered := 0
 	for _, row := range output {
-		if row.line != "" {
-			lines = append(lines, row.line)
+		if row.site == "" {
+			continue
 		}
-		if row.replied {
+		if row.dnsError != "" {
+			lines = append(lines, row.site+" · DNS: "+row.dnsError)
+			table.addRow(reportSpan{text: row.site}, reportSpan{row.dnsError, ansiError}, reportSpan{}, reportSpan{})
+			continue
+		}
+		if row.httpCode != 0 || row.httpsCode != 0 {
 			answered++
 		}
+		lines = append(lines, fmt.Sprintf("%s · DNS ✓ · HTTP %s · HTTPS %s", row.site, row.http, row.https))
+		table.addRow(reportSpan{text: row.site}, reportSpan{"✓", ansiSuccess},
+			websiteCell(row.http, row.httpCode), websiteCell(row.https, row.httpsCode))
 	}
-	return notes + strings.Join(lines, "\n"), answered
+	return "Ошибки DNS, TLS и коды HTTP показывают симптомы доступности. " + notes + "\n\n" + strings.Join(lines, "\n"), answered, table
 }
 
-func filterSite(ctx context.Context, client *http.Client, site string) (string, bool) {
+func websiteCell(text string, code int) reportSpan {
+	tone := ansiPartial
+	switch {
+	case code == 0 || code == http.StatusUnavailableForLegalReasons || code >= 500:
+		tone = ansiError
+	case code >= 200 && code < 300:
+		tone = ansiSuccess
+	case code >= 300 && code < 400:
+		tone = ansiMeasure
+	}
+	return reportSpan{text, tone}
+}
+
+func filterSite(ctx context.Context, client *http.Client, site string) catalogWebsiteReading {
+	reading := catalogWebsiteReading{site: site}
 	target, err := url.Parse("https://" + site)
 	if err != nil {
-		return site + " · некорректный адрес", false
+		reading.dnsError = "некорректный адрес"
+		return reading
 	}
 	dnsCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	if _, err := net.DefaultResolver.LookupHost(dnsCtx, target.Hostname()); err != nil {
-		return fmt.Sprintf("%s · DNS: %s", site, errorMessage(err)), false
+		reading.dnsError = errorMessage(err)
+		return reading
 	}
-	plain, httpReply := websiteStatus(ctx, client, "http://"+site)
-	secure, httpsReply := websiteStatus(ctx, client, target.String())
-	return fmt.Sprintf("%s · DNS ✓ · HTTP %s · HTTPS %s", site, plain, secure), httpReply || httpsReply
+	reading.http, reading.httpCode = websiteStatus(ctx, client, "http://"+site)
+	reading.https, reading.httpsCode = websiteStatus(ctx, client, target.String())
+	return reading
 }
 
-func websiteStatus(ctx context.Context, client *http.Client, endpoint string) (string, bool) {
+func websiteStatus(ctx context.Context, client *http.Client, endpoint string) (string, int) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return errorMessage(err), false
+		return errorMessage(err), 0
 	}
 	request.Header.Set("User-Agent", "VPS-Lens/"+version)
 	response, err := client.Do(request)
 	if err != nil {
-		return errorMessage(err), false
+		return errorMessage(err), 0
 	}
 	defer response.Body.Close()
 	status := strconv.Itoa(response.StatusCode)
@@ -203,5 +262,5 @@ func websiteStatus(ctx context.Context, client *http.Client, endpoint string) (s
 	if response.StatusCode == http.StatusUnavailableForLegalReasons {
 		status += " · ограничение по правовым причинам"
 	}
-	return status, true
+	return status, response.StatusCode
 }

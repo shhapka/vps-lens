@@ -25,6 +25,8 @@ type liveReport struct {
 	name    string
 	phase   string
 	started time.Time
+	begin   time.Time
+	marks   []reportSpan
 	err     error
 	stop    chan struct{}
 	done    chan struct{}
@@ -35,9 +37,8 @@ func startLiveReport(result report, display textDisplay, out io.Writer) *liveRep
 }
 
 func beginLiveReport(title string, startedAt time.Time, total int, display textDisplay, out io.Writer) *liveReport {
-	live := &liveReport{out: out, display: display, total: total}
-	live.write("\n" + display.paint(title, ansiAccent) + "\n")
-	live.write("Замер " + startedAt.Format("2006-01-02 15:04:05 MST") + "\n\n")
+	live := &liveReport{out: out, display: display, total: total, begin: startedAt}
+	live.write("\n" + display.heading(title, startedAt.Format("2006-01-02 15:04:05 MST")) + "\n")
 	if display.terminal && display.color {
 		live.stop, live.done = make(chan struct{}), make(chan struct{})
 		go live.refresh()
@@ -78,6 +79,10 @@ func (live *liveReport) start(name string) progressUpdate {
 func (live *liveReport) setPhase(phase string) {
 	live.mu.Lock()
 	defer live.mu.Unlock()
+	phase = strings.Join(strings.Fields(cleanCatalogOutput(phase)), " ")
+	if live.phase == phase {
+		return
+	}
 	live.phase = phase
 	live.drawProgress()
 }
@@ -86,17 +91,42 @@ func (live *liveReport) drawProgress() {
 	if !live.display.terminal {
 		return
 	}
-	elapsed := time.Since(live.started).Truncate(time.Second)
-	text := fmt.Sprintf("%d/%d  %s  %s", live.step, live.total, elapsed, live.name)
-	if live.phase != "" {
-		text += " · " + live.phase
-	}
+	line := live.progressLine(time.Since(live.started), time.Since(live.begin))
 	if live.display.color {
-		line := wrapCells(text, live.display.width)[0]
-		live.write("\r\x1b[2K" + live.display.paint(line, ansiAccent))
+		live.write("\r\x1b[2K" + live.display.drawLine(line))
 		return
 	}
-	live.write(text + "\n")
+	live.write(live.display.drawLine(line) + "\n")
+}
+
+func (live *liveReport) progressLine(stepElapsed, totalElapsed time.Duration) reportLine {
+	width := live.display.width
+	prefix := fmt.Sprintf("%d/%d", live.step, live.total)
+	if cellWidth(prefix)+5 >= width {
+		return reportLine{{ellipsisCells(prefix+" "+live.name, width), ansiTitle}}
+	}
+	timeLabel := elapsedLabel(stepElapsed) + " / " + elapsedLabel(totalElapsed)
+	if width < 72 {
+		timeLabel = elapsedLabel(stepElapsed)
+	}
+	line := reportLine{{prefix, ansiAccent}, {text: "  "}}
+	if width >= 58 && live.total <= 12 {
+		line = append(line, live.marks...)
+		line = append(line, reportSpan{"●", ansiAccent})
+		line = append(line, reportSpan{strings.Repeat("·", max(0, live.total-live.step)), ansiBorder}, reportSpan{text: "  "})
+	}
+	available := max(1, width-line.width()-cellWidth(timeLabel)-2)
+	name := ellipsisCells(live.name, available)
+	detail := ""
+	if remaining := available - cellWidth(name) - 3; live.phase != "" && remaining >= 8 {
+		detail = " · " + ellipsisCells(live.phase, remaining)
+	}
+	line = append(line, reportSpan{name, ansiTitle}, reportSpan{detail, ansiTrack})
+	line = append(line, reportSpan{text: strings.Repeat(" ", max(1, width-line.width()-cellWidth(timeLabel)))}, reportSpan{timeLabel, ansiMeasure})
+	if line.width() > width {
+		return reportLine{{ellipsisCells(prefix+" "+live.name, width), ansiTitle}}
+	}
+	return line
 }
 
 func (live *liveReport) show(result report, test testChoice) {
@@ -112,21 +142,35 @@ func (live *liveReport) showCard(card reportCard) {
 	if live.display.color {
 		live.write("\r\x1b[2K")
 	}
+	if live.name != "" {
+		if card.badge.text == "" {
+			card.badge = reportSpan{"✓ Готово", ansiSuccess}
+			if card.problem != "" {
+				card.badge = reportSpan{"× Ошибка", ansiError}
+			}
+		}
+		mark := "✓"
+		switch card.badge.tone {
+		case ansiError:
+			mark = "×"
+		case ansiPartial:
+			mark = "–"
+		}
+		live.marks = append(live.marks, reportSpan{mark, card.badge.tone})
+		card.badge.text += "  " + measuredDuration(time.Since(live.started))
+	}
 	live.name = ""
-	if live.display.panels {
-		width := live.display.width
-		live.write(strings.Join(live.display.frame(card.lines(width-4), width), "\n") + "\n\n")
-		return
-	}
-	for _, line := range card.lines(live.display.width) {
-		live.write(live.display.drawLine(line) + "\n")
-	}
-	live.write("\n")
+	live.write(strings.Join(card.render(live.display, live.display.width), "\n") + "\n\n")
 }
 
 func (live *liveReport) finish(result report) error {
 	status, tone := result.status()
-	return live.finishText(live.display.paint(status, tone) + "\n" + live.display.renderVerdict(result.Verdict))
+	footer := live.display.renderVerdict(result.Verdict)
+	if footer != "" {
+		footer += "\n"
+	}
+	footer += strings.Join(live.display.lines(textRows(status, tone, live.display.width)), "\n") + "\n"
+	return live.finishText(footer)
 }
 
 func (live *liveReport) finishText(footer string) error {

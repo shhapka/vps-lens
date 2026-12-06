@@ -16,6 +16,7 @@ type catalogOptions struct {
 	diskDir       string
 	sshPort       int
 	yabsGeekbench bool
+	view          *reportCard
 }
 
 type catalogCheck func(context.Context, catalogOptions, progressUpdate) (string, error)
@@ -100,6 +101,7 @@ type catalogResult struct {
 	TimeMS int64  `json:"duration_ms"`
 	Output string `json:"output,omitempty"`
 	Reason string `json:"reason,omitempty"`
+	view   reportCard
 }
 
 type catalogReport struct {
@@ -137,12 +139,7 @@ func runCatalog(ctx context.Context, selected []int, options catalogOptions, dis
 			return fmt.Errorf("вывод отчёта — %w", err)
 		}
 	} else {
-		tone := ansiSuccess
-		if completed < len(selected) {
-			tone = ansiPartial
-		}
-		status := fmt.Sprintf("Выполнено %d из %d проверок.", completed, len(selected))
-		if err := live.finishText(display.paint(status, tone) + "\n"); err != nil {
+		if err := live.finishText(result.summary(display, completed, time.Since(result.StartedAt))); err != nil {
 			return fmt.Errorf("вывод отчёта — %w", err)
 		}
 	}
@@ -163,6 +160,7 @@ func executeCatalogTest(ctx context.Context, test catalogTest, options catalogOp
 	start := time.Now()
 	testCtx, cancel := context.WithTimeout(ctx, test.timeout)
 	defer cancel()
+	options.view = &item.view
 	output, err := test.check(testCtx, options, update)
 	item.Output, item.TimeMS = cleanCatalogOutput(output), time.Since(start).Milliseconds()
 	if err == nil && item.Output == "" {
@@ -179,16 +177,57 @@ func executeCatalogTest(ctx context.Context, test catalogTest, options catalogOp
 }
 
 func (item catalogResult) card() reportCard {
-	state := "Выполнено"
+	card := item.view
+	card.title = item.Name
+	card.badge = item.badge()
+	card.problem = item.Reason
+	if card.body == "" && len(card.tables) == 0 && len(card.metrics) == 0 && len(card.rows) == 0 {
+		card.body = item.Output
+	}
+	return card
+}
+
+func (item catalogResult) badge() reportSpan {
 	switch item.Status {
 	case catalogFailed:
-		state = "Ошибка"
+		return reportSpan{"× Ошибка", ansiError}
 	case catalogSkipped:
-		state = "Пропущено"
+		return reportSpan{"– Пропущено", ansiPartial}
+	default:
+		return reportSpan{"✓ Готово", ansiSuccess}
 	}
-	rows := []reportField{{"Статус", state + " · " + (time.Duration(item.TimeMS) * time.Millisecond).String()}}
-	if item.Reason != "" {
-		rows = append(rows, reportField{"Причина", item.Reason})
+}
+
+func (report catalogReport) summary(display textDisplay, completed int, elapsed time.Duration) string {
+	tone := ansiSuccess
+	if completed < len(report.Tests) {
+		tone = ansiPartial
 	}
-	return reportCard{title: item.Name, rows: rows, body: item.Output}
+	status := fmt.Sprintf("Выполнено %d из %d проверок.", completed, len(report.Tests))
+	if len(report.Tests) < 2 {
+		return strings.Join(display.lines(textRows(status, tone, display.width)), "\n") + "\n"
+	}
+	table := reportTable{headers: []string{"Проверка", "Статус", "Время"}, right: map[int]bool{2: true}}
+	var failed, skipped int
+	for _, test := range report.Tests {
+		if test.Status == catalogFailed {
+			failed++
+		}
+		if test.Status == catalogSkipped {
+			skipped++
+		}
+		table.addRow(reportSpan{text: test.Name}, test.badge(), reportSpan{measuredDuration(time.Duration(test.TimeMS) * time.Millisecond), ansiMeasure})
+	}
+	card := reportCard{
+		title: "Итоги каталога",
+		badge: reportSpan{status, tone},
+		metrics: []reportField{
+			{"Общее время", measuredDuration(elapsed)},
+		},
+		tables: []reportTable{table},
+	}
+	if failed > 0 || skipped > 0 {
+		card.metrics = append(card.metrics, reportField{"Ошибки / пропуски", fmt.Sprintf("%d / %d", failed, skipped)})
+	}
+	return strings.Join(card.render(display, display.width), "\n") + "\n"
 }

@@ -111,10 +111,14 @@ func TestCatalogCheckHostParsesTCPAndPing(t *testing.T) {
 		{"ping", "192.0.2.1", "ответов 2/4 · потери 50 % · среднее 29.0 мс"},
 	} {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		output, err := runCheckHost(ctx, server.URL, check.mode, check.target, nil)
+		var view reportCard
+		output, err := runCheckHost(ctx, server.URL, check.mode, check.target, nil, &view)
 		cancel()
 		if err != nil || !strings.Contains(output, check.wanted) {
 			t.Errorf("%s output: %s · %v", check.mode, output, err)
+		}
+		if len(view.tables) != 1 || len(view.tables[0].rows) == 0 {
+			t.Errorf("%s results were absent from the terminal table", check.mode)
 		}
 	}
 }

@@ -32,12 +32,64 @@ func requireCatalogTools(names ...string) error {
 	return nil
 }
 
-func checkSysbenchCPU(ctx context.Context, _ catalogOptions, update progressUpdate) (string, error) {
+func checkSysbenchCPU(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
 	if err := requireCatalogTools("sysbench"); err != nil {
 		return "", err
 	}
 	update.phase("Нагрузка на один поток")
-	return runCatalogCommand(ctx, "", "sysbench", "cpu", "run", "--threads=1")
+	output, err := runCatalogCommand(ctx, "", "sysbench", "cpu", "run", "--threads=1")
+	if options.view != nil && err == nil {
+		presentSysbench(options.view, output)
+	}
+	return output, err
+}
+
+func presentSysbench(card *reportCard, output string) {
+	latency := reportTable{title: "Задержка операций", headers: []string{"Показатель", "мс"}, right: map[int]bool{1: true}}
+	fairness := reportTable{title: "Распределение нагрузки", headers: []string{"Показатель", "Среднее / СКО"}}
+	keys := map[string]string{
+		"min": "Минимум", "avg": "Средняя", "max": "Максимум", "95th percentile": "p95", "sum": "Сумма",
+	}
+	var section string
+	for _, line := range strings.Split(cleanCatalogOutput(output), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		switch key {
+		case "events per second":
+			card.addMetrics(reportField{"Событий в секунду", value})
+		case "total number of events":
+			card.addMetrics(reportField{"Всего событий", value})
+		case "total time":
+			if seconds, ok := strings.CutSuffix(value, "s"); ok {
+				value = seconds + " с"
+			}
+			card.addMetrics(reportField{"Время нагрузки", value})
+		case "Prime numbers limit":
+			card.rows = append(card.rows, reportField{"Предел поиска простых", value})
+		case "Number of threads":
+			card.rows = append(card.rows, reportField{"Потоки", value})
+		case "Latency (ms)", "Threads fairness":
+			section = key
+		default:
+			if label, exists := keys[key]; exists && section == "Latency (ms)" {
+				latency.addPlainRow(label, value)
+			}
+			if section == "Threads fairness" && value != "" {
+				switch key {
+				case "events (avg/stddev)":
+					key = "События"
+				case "execution time (avg/stddev)":
+					key = "Время выполнения"
+				}
+				fairness.addPlainRow(key, value)
+			}
+		}
+	}
+	card.addTable(latency)
+	card.addTable(fairness)
 }
 
 type catalogOutput struct {

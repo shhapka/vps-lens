@@ -171,29 +171,31 @@ func (display textDisplay) renderCatalogMenu() string {
 }
 
 func (display textDisplay) renderOptions(title string, items []menuItem, gapBefore int, back string) string {
-	width := min(display.width, 78)
-	inner := width
-	if display.panels {
-		inner -= 4
-	}
+	width := min(display.width, 94)
+	inner := display.contentWidth(width)
 	var lines []reportLine
+	digits := 1
+	if len(items) >= 10 {
+		digits = 2
+	}
 	appendChoice := func(number int, item menuItem) {
-		key := fmt.Sprintf("%d  ", number)
+		key := fmt.Sprintf("%*d  ", digits, number)
 		label := item.label
 		inline := item.detail
+		detail := ""
 		if inline != "" && cellWidth(key+label+" · "+inline)+2+cellWidth(item.duration) <= inner {
-			label += " · " + inline
+			detail = " · " + inline
 			inline = ""
 		}
-		gap := inner - cellWidth(key+label) - cellWidth(item.duration)
+		gap := inner - cellWidth(key+label+detail) - cellWidth(item.duration)
 		if gap >= 2 {
 			lines = append(lines, reportLine{
-				{text: key, tone: ansiAccent}, {text: label},
+				{text: key, tone: ansiAccent}, {text: label, tone: ansiTitle}, {text: detail, tone: ansiTrack},
 				{text: strings.Repeat(" ", gap)}, {text: item.duration, tone: ansiMeasure},
 			})
 		} else {
 			for _, row := range wrapCells(key+label, inner) {
-				lines = append(lines, reportLine{{text: row}})
+				lines = append(lines, reportLine{{text: row, tone: ansiTitle}})
 			}
 			indent := min(3, max(0, inner-1))
 			for _, row := range wrapCells(item.duration, inner-indent) {
@@ -203,21 +205,12 @@ func (display textDisplay) renderOptions(title string, items []menuItem, gapBefo
 		if inline != "" {
 			indent := min(3, max(0, inner-1))
 			for _, row := range wrapCells(inline, inner-indent) {
-				lines = append(lines, reportLine{{text: strings.Repeat(" ", indent) + row}})
+				lines = append(lines, reportLine{{text: strings.Repeat(" ", indent) + row, tone: ansiTrack}})
 			}
 		}
 	}
-	const timeTitle = "Ориентир"
-	if gap := inner - cellWidth(title) - cellWidth(timeTitle); gap >= 2 {
-		lines = append(lines, reportLine{{title, ansiTitle}, {text: strings.Repeat(" ", gap)}, {timeTitle, ansiTitle}})
-	} else {
-		for _, row := range wrapCells(title, inner) {
-			lines = append(lines, reportLine{{text: row, tone: ansiTitle}})
-		}
-	}
-	lines = append(lines, nil)
 	for i, item := range items {
-		if i == gapBefore {
+		if i == gapBefore || (gapBefore >= 0 && i == len(items)-1) {
 			lines = append(lines, nil)
 		}
 		appendChoice(i+1, item)
@@ -225,14 +218,10 @@ func (display textDisplay) renderOptions(title string, items []menuItem, gapBefo
 	lines = append(lines, nil)
 	appendChoice(0, menuItem{label: back, duration: "сразу"})
 	var out strings.Builder
-	fmt.Fprintln(&out, display.paint("VPS Lens "+version, ansiAccent))
-	fmt.Fprintln(&out)
-	if display.panels {
-		fmt.Fprintln(&out, strings.Join(display.frame(lines, width), "\n"))
-	} else {
-		for _, line := range lines {
-			fmt.Fprintln(&out, display.drawLine(line))
-		}
-	}
+	menuDisplay := display
+	menuDisplay.width = width
+	out.WriteByte('\n')
+	out.WriteString(menuDisplay.heading("VPS Lens "+version, ""))
+	fmt.Fprintln(&out, strings.Join(display.panel(reportSpan{title, ansiTitle}, reportSpan{"Время прогона", ansiTrack}, lines, width), "\n"))
 	return out.String()
 }

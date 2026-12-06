@@ -20,12 +20,12 @@ import (
 
 const checkHostBase = "https://check-host.net"
 
-func checkIncomingPing(ctx context.Context, _ catalogOptions, update progressUpdate) (string, error) {
+func checkIncomingPing(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
 	ip, err := catalogPublicIPv4(ctx)
 	if err != nil {
 		return "", err
 	}
-	return runCheckHost(ctx, checkHostBase, "ping", ip, update)
+	return runCheckHost(ctx, checkHostBase, "ping", ip, update, options.view)
 }
 
 func checkIncomingSSH(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
@@ -37,7 +37,7 @@ func checkIncomingSSH(ctx context.Context, options catalogOptions, update progre
 	if port == 0 {
 		port = detectCatalogSSHPort(ctx)
 	}
-	return runCheckHost(ctx, checkHostBase, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)), update)
+	return runCheckHost(ctx, checkHostBase, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)), update, options.view)
 }
 
 func catalogPublicIPv4(ctx context.Context) (string, error) {
@@ -88,7 +88,7 @@ type checkHostJob struct {
 
 var safeCheckHostID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
-func runCheckHost(ctx context.Context, base, mode, target string, update progressUpdate) (string, error) {
+func runCheckHost(ctx context.Context, base, mode, target string, update progressUpdate, view *reportCard) (string, error) {
 	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
@@ -114,28 +114,45 @@ func runCheckHost(ctx context.Context, base, mode, target string, update progres
 	update.phase("Ожидание результатов узлов")
 	results, pollErr := pollCheckHost(ctx, client, base+"/check-result/"+job.RequestID, job.Nodes)
 	var report strings.Builder
+	link := base + "/check-report/" + job.RequestID
 	fmt.Fprintln(&report, "Цель · "+target)
-	fmt.Fprintln(&report, "Источник · "+base+"/check-report/"+job.RequestID)
+	fmt.Fprintln(&report, "Источник · "+link)
+	table := reportTable{
+		title: "Замеры с внешних узлов", headers: []string{"Локация", "Узел / ASN", "Ответы", "Потери", "Средняя задержка"},
+		right: map[int]bool{2: true, 3: true, 4: true},
+	}
 	if mode == "tcp" {
 		fmt.Fprintln(&report, "Доступность TCP с выбранных узлов России")
+		table.title = "TCP-подключения с узлов России"
+		table.headers = []string{"Локация", "Узел / ASN", "Статус", "Задержка", "Подробности"}
+		table.right = map[int]bool{3: true}
 	}
 	answered := 0
 	for _, id := range selected {
 		node := available.Nodes[id]
-		label := node.Location[2] + ", " + strings.ToUpper(node.Location[0]) + " · " + id
+		location := node.Location[2] + ", " + strings.ToUpper(node.Location[0])
+		source := id
 		if node.ASN != "" {
-			label += " · " + node.ASN
+			source += " · " + node.ASN
 		}
 		status := "узел не запустил проверку"
+		cells := []reportSpan{{status, ansiPartial}}
 		if _, scheduled := job.Nodes[id]; scheduled {
 			status = "результат не получен"
+			cells[0].text = status
 			if reading, ok := checkHostReading(mode, results[id]); ok {
 				answered++
-				status = reading
+				status, cells = reading.text, reading.cells
 			}
 		}
-		fmt.Fprintln(&report, label+" · "+status)
+		fmt.Fprintln(&report, location+" · "+source+" · "+status)
+		table.addRow(append([]reportSpan{{text: location}, {source, ansiTrack}}, cells...)...)
 	}
+	view.addMetrics(reportField{"Цель", target}, reportField{"Ответили узлы", fmt.Sprintf("%d из %d", answered, len(selected))})
+	if view != nil {
+		view.rows = append(view.rows, reportField{"Отчёт Check-Host", link})
+	}
+	view.addTable(table)
 	if pollErr != nil {
 		return report.String(), pollErr
 	}
@@ -235,7 +252,12 @@ func pollCheckHost(ctx context.Context, client *http.Client, endpoint string, no
 	}
 }
 
-func checkHostReading(mode string, raw json.RawMessage) (string, bool) {
+type incomingReading struct {
+	text  string
+	cells []reportSpan
+}
+
+func checkHostReading(mode string, raw json.RawMessage) (incomingReading, bool) {
 	if mode == "tcp" {
 		var readings []struct {
 			Seconds *float64 `json:"time"`
@@ -243,17 +265,20 @@ func checkHostReading(mode string, raw json.RawMessage) (string, bool) {
 		}
 		if err := json.Unmarshal(raw, &readings); err == nil && len(readings) != 0 {
 			if readings[0].Seconds != nil {
-				return fmt.Sprintf("TCP доступен · %.1f мс", *readings[0].Seconds*1000), true
+				delay := fmt.Sprintf("%.1f мс", *readings[0].Seconds*1000)
+				return incomingReading{"TCP доступен · " + delay, []reportSpan{{"✓ Доступен", ansiSuccess}, {delay, ansiMeasure}}}, true
 			}
 			if readings[0].Error != "" {
-				return "TCP недоступен · " + readings[0].Error, true
+				return incomingReading{"TCP недоступен · " + readings[0].Error, []reportSpan{
+					{"× Недоступен", ansiError}, {}, {text: readings[0].Error},
+				}}, true
 			}
 		}
-		return "", false
+		return incomingReading{}, false
 	}
 	var readings [][][]json.RawMessage
 	if err := json.Unmarshal(raw, &readings); err != nil {
-		return "", false
+		return incomingReading{}, false
 	}
 	sent, received, total := 0, 0, 0.0
 	for _, group := range readings {
@@ -270,12 +295,22 @@ func checkHostReading(mode string, raw json.RawMessage) (string, bool) {
 		}
 	}
 	if sent == 0 {
-		return "", false
+		return incomingReading{}, false
 	}
 	loss := float64(sent-received) * 100 / float64(sent)
-	status := fmt.Sprintf("ответов %d/%d · потери %.0f %%", received, sent, loss)
-	if received > 0 {
-		status += fmt.Sprintf(" · среднее %.1f мс", total*1000/float64(received))
+	tone := ansiSuccess
+	if received == 0 {
+		tone = ansiError
+	} else if loss > 0 {
+		tone = ansiPartial
 	}
-	return status, true
+	count := fmt.Sprintf("%d/%d", received, sent)
+	lossValue := fmt.Sprintf("%.0f %%", loss)
+	status := "ответов " + count + " · потери " + lossValue
+	delay := "—"
+	if received > 0 {
+		delay = fmt.Sprintf("%.1f мс", total*1000/float64(received))
+		status += " · среднее " + delay
+	}
+	return incomingReading{status, []reportSpan{{text: count}, {lossValue, tone}, {delay, ansiMeasure}}}, true
 }

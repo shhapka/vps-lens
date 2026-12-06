@@ -50,7 +50,7 @@ func (chart reportChart) lines(width int) []reportLine {
 			scale = max(scale, datum.measure)
 		}
 	}
-	length := width - labels - values - 4
+	length := min(28, width-labels-values-4)
 	for _, datum := range chart.values {
 		label := padCells(datum.label, labels)
 		value := strings.Repeat(" ", values-cellWidth(datum.value)) + datum.value
@@ -58,7 +58,7 @@ func (chart reportChart) lines(width int) []reportLine {
 			for _, text := range wrapCells(datum.label+"  "+datum.value, width) {
 				lines = append(lines, reportLine{{text: text, tone: datum.tone}})
 			}
-			lines = append(lines, meter(datum.measure, scale, width, datum.tone))
+			lines = append(lines, meter(datum.measure, scale, min(width, 28), datum.tone))
 			continue
 		}
 		line := reportLine{{text: label + "  "}}
@@ -70,6 +70,9 @@ func (chart reportChart) lines(width int) []reportLine {
 }
 
 func meter(value, scale float64, length int, tone string) reportLine {
+	if length <= 0 {
+		return nil
+	}
 	filled := 0
 	if scale > 0 {
 		filled = int(math.Round(min(1, max(0, value/scale)) * float64(length*8)))
@@ -88,7 +91,7 @@ func meter(value, scale float64, length int, tone string) reportLine {
 		line = append(line, reportSpan{text: string(fractionalBlock[fraction]), tone: tone})
 		whole++
 	}
-	return append(line, reportSpan{text: strings.Repeat("▱", length-whole), tone: ansiTrack})
+	return append(line, reportSpan{text: strings.Repeat("─", length-whole), tone: ansiBorder})
 }
 
 var fractionalBlock = [...]rune{' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'}
@@ -99,10 +102,11 @@ func (chart reportChart) phaseLines(width int) []reportLine {
 	total := wait.measure + transfer.measure
 	var lines []reportLine
 	if total > 0 {
-		waitCells := int(math.Round(wait.measure / total * float64(width)))
+		length := min(width, 40)
+		waitCells := int(math.Round(wait.measure / total * float64(length)))
 		lines = append(lines, reportLine{
 			{text: strings.Repeat("▱", waitCells), tone: wait.tone},
-			{text: strings.Repeat("▰", width-waitCells), tone: transfer.tone},
+			{text: strings.Repeat("▰", length-waitCells), tone: transfer.tone},
 		})
 	}
 	waitLegend := "▱ " + wait.label + "  " + wait.value
