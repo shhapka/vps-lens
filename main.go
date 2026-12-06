@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const version = "0.1.1"
+const version = "0.1.2"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -27,7 +27,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	flags.SetOutput(errOut)
 	diskDir := flags.String("disk-dir", ".", "каталог для временного файла теста диска")
 	networkURL := flags.String("network-url", defaultNetworkURL, "HTTP(S)-адрес для загрузки 8 МиБ")
-	ipURL := flags.String("ip-url", defaultIPURL, "HTTP(S)-адрес сервиса, который возвращает IP обычным текстом")
+	ipURL := flags.String("ip-url", "", "HTTP(S)-адрес для одной проверки IP. По умолчанию проверяются IPv4 и IPv6")
 	jsonOutput := flags.Bool("json", false, "вывести отчёт в JSON")
 	showVersion := flags.Bool("version", false, "показать версию")
 	flags.Usage = func() {
@@ -55,10 +55,13 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "--network-url —", err)
 		return 2
 	}
-	ipTarget, err := endpoint(*ipURL)
-	if err != nil {
-		fmt.Fprintln(errOut, "--ip-url —", err)
-		return 2
+	var ipTarget *url.URL
+	if *ipURL != "" {
+		ipTarget, err = endpoint(*ipURL)
+		if err != nil {
+			fmt.Fprintln(errOut, "--ip-url —", err)
+			return 2
+		}
 	}
 
 	result := report{

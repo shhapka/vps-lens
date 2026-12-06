@@ -11,7 +11,11 @@ import (
 	"time"
 )
 
-const cpuTestDuration = time.Second
+const (
+	cpuTestDuration = time.Second
+	cpuWindows      = 8
+	cpuWindow       = cpuTestDuration / cpuWindows
+)
 
 type cpuResult struct {
 	Model        string      `json:"model,omitempty"`
@@ -25,6 +29,7 @@ type cpuResult struct {
 type cpuSample struct {
 	Workers int `json:"workers"`
 	sample
+	windows [cpuWindows]int64
 }
 
 func checkCPU(ctx context.Context) cpuResult {
@@ -64,22 +69,31 @@ func benchmarkCPU(ctx context.Context, workers int) cpuSample {
 	block := make([]byte, 256<<10)
 	started := time.Now()
 	deadline := started.Add(cpuTestDuration)
-	completed := make(chan int64, workers)
+	completed := make(chan [cpuWindows]int64, workers)
 	for range workers {
 		go func() {
-			var bytes int64
-			for ctx.Err() == nil && time.Now().Before(deadline) {
+			var windows [cpuWindows]int64
+			for ctx.Err() == nil {
+				now := time.Now()
+				if !now.Before(deadline) {
+					break
+				}
 				sha256.Sum256(block)
-				bytes += int64(len(block))
+				window := int(now.Sub(started) / cpuWindow)
+				windows[window] += int64(len(block))
 			}
-			completed <- bytes
+			completed <- windows
 		}()
 	}
 	var bytes int64
+	var windows [cpuWindows]int64
 	for range workers {
-		bytes += <-completed
+		for i, measured := range <-completed {
+			windows[i] += measured
+			bytes += measured
+		}
 	}
-	return cpuSample{Workers: workers, sample: newSample(bytes, time.Since(started))}
+	return cpuSample{Workers: workers, sample: newSample(bytes, time.Since(started)), windows: windows}
 }
 
 func cpuModel() string {

@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"os"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -24,5 +25,8 @@ func reportDisplay(out io.Writer) textDisplay {
 	}
 	display.panels = display.width >= 32 && os.Getenv("TERM") != "dumb"
 	display.color = display.panels && os.Getenv("NO_COLOR") == ""
+	colorTerm := strings.ToLower(os.Getenv("COLORTERM"))
+	display.trueColor = display.color && (colorTerm == "truecolor" || colorTerm == "24bit")
+	display.color256 = display.color && strings.Contains(os.Getenv("TERM"), "256color")
 	return display
 }

@@ -14,10 +14,14 @@ import (
 
 const (
 	defaultNetworkURL = "https://speed.cloudflare.com/__down?bytes=8388608"
-	defaultIPURL      = "https://api64.ipify.org/"
 	networkTestBytes  = 8 << 20
 	networkTimeout    = 12 * time.Second
 	ipTimeout         = 5 * time.Second
+)
+
+var (
+	ipv4Endpoint = url.URL{Scheme: "https", Host: "api.ipify.org", Path: "/"}
+	ipv6Endpoint = url.URL{Scheme: "https", Host: "api6.ipify.org", Path: "/"}
 )
 
 type networkResult struct {
@@ -27,11 +31,17 @@ type networkResult struct {
 	Error      string   `json:"error,omitempty"`
 }
 
-type ipResult struct {
+type ipProbe struct {
 	Target  string `json:"target"`
 	Address string `json:"address,omitempty"`
 	Family  string `json:"family,omitempty"`
 	Error   string `json:"error,omitempty"`
+}
+
+type ipResult struct {
+	ipProbe
+	IPv4 *ipProbe `json:"ipv4,omitempty"`
+	IPv6 *ipProbe `json:"ipv6,omitempty"`
 }
 
 func checkNetwork(ctx context.Context, target *url.URL) networkResult {
@@ -62,17 +72,43 @@ func checkNetwork(ctx context.Context, target *url.URL) networkResult {
 }
 
 func checkIP(ctx context.Context, target *url.URL) ipResult {
-	result := ipResult{Target: targetLabel(target)}
+	if target != nil {
+		return ipResult{ipProbe: checkIPFamily(ctx, target, "")}
+	}
+	return checkBothIPFamilies(ctx, &ipv4Endpoint, &ipv6Endpoint)
+}
+
+func checkBothIPFamilies(ctx context.Context, ipv4Target, ipv6Target *url.URL) ipResult {
+	first := make(chan ipProbe, 1)
+	go func() { first <- checkIPFamily(ctx, ipv4Target, "IPv4") }()
+	ipv6 := checkIPFamily(ctx, ipv6Target, "IPv6")
+	ipv4 := <-first
+	primary := ipv4
+	if ipv4.Address == "" {
+		primary = ipv6
+	}
+	if primary.Address == "" {
+		primary.Error = fmt.Sprintf("IPv4 — %s · IPv6 — %s", ipv4.Error, ipv6.Error)
+	}
+	return ipResult{ipProbe: primary, IPv4: &ipv4, IPv6: &ipv6}
+}
+
+func checkIPFamily(ctx context.Context, target *url.URL, expected string) ipProbe {
+	result := ipProbe{Target: targetLabel(target)}
 	address, err := fetchIP(ctx, target)
 	if err != nil {
 		result.Error = errorMessage(err)
 		return result
 	}
-	result.Address = address.String()
-	result.Family = "IPv6"
+	family := "IPv6"
 	if address.Is4() {
-		result.Family = "IPv4"
+		family = "IPv4"
 	}
+	if expected != "" && expected != family {
+		result.Error = fmt.Sprintf("сервис вернул %s вместо %s", family, expected)
+		return result
+	}
+	result.Address, result.Family = address.String(), family
 	return result
 }
 

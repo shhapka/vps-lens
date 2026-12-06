@@ -15,13 +15,18 @@ const (
 	ansiSuccess = "\x1b[1;32m"
 	ansiPartial = "\x1b[1;33m"
 	ansiError   = "\x1b[1;31m"
+	ansiMeasure = "\x1b[36m"
+	ansiWait    = "\x1b[35m"
+	ansiTrack   = "\x1b[2m"
 	ansiReset   = "\x1b[0m"
 )
 
 type textDisplay struct {
-	width  int
-	panels bool
-	color  bool
+	width     int
+	panels    bool
+	color     bool
+	trueColor bool
+	color256  bool
 }
 
 type reportCard struct {
@@ -29,31 +34,57 @@ type reportCard struct {
 	metric  string
 	caption string
 	rows    []reportField
+	chart   reportChart
+	trend   []float64
 	problem string
 }
 
 type reportField struct{ label, value string }
-type reportLine struct{ text, tone string }
+type reportSpan struct{ text, tone string }
+type reportLine []reportSpan
 
-func (r report) cards() [4]reportCard {
+func (r report) cards(graphical bool) [4]reportCard {
 	cpu := reportCard{title: "Процессор", problem: r.CPU.Error}
 	if r.CPU.Model != "" {
 		cpu.rows = append(cpu.rows, reportField{"Модель", r.CPU.Model})
 	}
 	cpu.rows = append(cpu.rows, reportField{"vCPU", fmt.Sprintf("%d · %s", r.CPU.VCPUs, r.CPU.Architecture)})
+	var hashRates []chartDatum
 	for _, measurement := range r.CPU.SHA256 {
 		if measurement.Bytes == 0 {
 			continue
 		}
-		value := fmt.Sprintf("%.1f МиБ/с", measurement.mibPerSecond())
+		rate := measurement.mibPerSecond()
+		value := fmt.Sprintf("%.1f МиБ/с", rate)
+		hashRates = append(hashRates, chartDatum{fmt.Sprintf("×%d", measurement.Workers), value, rate, ansiMeasure})
 		if measurement.Workers == 1 {
 			cpu.metric, cpu.caption = value, "SHA-256 · 1 поток"
-		} else {
+			if graphical && r.CPU.Error == "" {
+				for _, bytes := range measurement.windows {
+					cpu.trend = append(cpu.trend, newSample(bytes, cpuWindow).mibPerSecond())
+				}
+			}
+		} else if !graphical {
 			cpu.rows = append(cpu.rows, reportField{fmt.Sprintf("SHA-256 ×%d", measurement.Workers), value})
 		}
 	}
+	if graphical && len(hashRates) > 1 {
+		cpu.chart = reportChart{title: "SHA-256 · потоки", values: hashRates}
+		cpu.metric, cpu.caption = "", ""
+	} else if graphical && len(hashRates) == 1 && cpu.metric == "" {
+		cpu.metric, cpu.caption = hashRates[0].value, "SHA-256 "+hashRates[0].label
+	}
 	if r.CPU.StealPercent != nil {
-		cpu.rows = append(cpu.rows, reportField{"CPU steal", fmt.Sprintf("%.2f %% · ожидание гипервизора", *r.CPU.StealPercent)})
+		steal := *r.CPU.StealPercent
+		value := fmt.Sprintf("%.2f %%", steal)
+		if graphical && len(hashRates) < 2 {
+			cpu.chart = reportChart{
+				title: "Ожидание гипервизора · CPU steal",
+				scale: 100, values: []chartDatum{{"Доля", value, steal, ansiWait}},
+			}
+		} else {
+			cpu.rows = append(cpu.rows, reportField{"CPU steal", value + " · ожидание гипервизора"})
+		}
 	}
 
 	disk := reportCard{title: "Диск", problem: r.Disk.Error}
@@ -61,8 +92,21 @@ func (r report) cards() [4]reportCard {
 		disk.metric = fmt.Sprintf("%.1f МиБ/с", r.Disk.Read.mibPerSecond())
 		disk.caption = fmt.Sprintf("Чтение · %d МиБ", r.Disk.Read.Bytes/(1<<20))
 		if r.Disk.Write != nil {
-			write := fmt.Sprintf("%.1f МиБ/с · с синхронизацией", r.Disk.Write.mibPerSecond())
-			disk.rows = append(disk.rows, reportField{"Запись", write})
+			writeRate := r.Disk.Write.mibPerSecond()
+			write := fmt.Sprintf("%.1f МиБ/с", writeRate)
+			if graphical {
+				disk.chart = reportChart{
+					title: fmt.Sprintf("Последовательно · %d МиБ", r.Disk.Read.Bytes/(1<<20)),
+					values: []chartDatum{
+						{"Чтение", disk.metric, r.Disk.Read.mibPerSecond(), ansiMeasure},
+						{"Запись", write, writeRate, ansiWait},
+					},
+				}
+				disk.metric, disk.caption = "", ""
+				disk.rows = append(disk.rows, reportField{"Запись", "С синхронизацией"})
+			} else {
+				disk.rows = append(disk.rows, reportField{"Запись", write + " · с синхронизацией"})
+			}
 		}
 		cache := "Скорость чтения может включать кеш"
 		if r.Disk.ReadCacheAdvice == "requested" {
@@ -81,12 +125,40 @@ func (r report) cards() [4]reportCard {
 		network.caption = fmt.Sprintf("Загрузка · %d МиБ", r.Network.Download.Bytes/(1<<20))
 	}
 	if r.Network.ResponseMS != nil {
-		network.rows = append(network.rows, reportField{"До заголовков", fmt.Sprintf("%.1f мс", *r.Network.ResponseMS)})
+		responseMS := *r.Network.ResponseMS
+		response := fmt.Sprintf("%.1f мс", responseMS)
+		if graphical && r.Network.Download != nil {
+			transferMS := r.Network.Download.DurationMS
+			network.chart = reportChart{
+				title: "Этапы загрузки", stacked: true,
+				values: []chartDatum{
+					{"До заголовков", response, responseMS, ansiWait},
+					{"Передача", fmt.Sprintf("%.1f мс", transferMS), transferMS, ansiMeasure},
+				},
+			}
+		} else {
+			network.rows = append(network.rows, reportField{"До заголовков", response})
+		}
 	}
 	network.rows = append(network.rows, reportField{"Точка", r.Network.Target})
 
-	ip := reportCard{title: "Публичный IP", metric: r.IP.Address, caption: r.IP.Family, problem: r.IP.Error}
-	ip.rows = append(ip.rows, reportField{"Сервис", r.IP.Target})
+	ip := reportCard{title: "Публичный IP", problem: r.IP.Error}
+	if r.IP.IPv4 != nil && r.IP.IPv6 != nil {
+		for _, result := range []struct {
+			label string
+			probe *ipProbe
+		}{{"IPv4", r.IP.IPv4}, {"IPv6", r.IP.IPv6}} {
+			value := result.probe.Address
+			if value == "" {
+				value = "Адрес не получен"
+			}
+			ip.rows = append(ip.rows, reportField{result.label, value})
+		}
+		ip.rows = append(ip.rows, reportField{"Сервис", "ipify"})
+	} else {
+		ip.metric, ip.caption = r.IP.Address, r.IP.Family
+		ip.rows = append(ip.rows, reportField{"Сервис", r.IP.Target})
+	}
 	return [4]reportCard{cpu, disk, network, ip}
 }
 
@@ -107,7 +179,7 @@ func (r report) text(display textDisplay) string {
 		fmt.Fprintf(&out, "%s%s%s  %s\n", display.paint(name, ansiAccent), gap, marker, display.paint(status, statusTone))
 		fmt.Fprintln(&out, when)
 	} else {
-		for _, value := range []reportLine{{name, ansiAccent}, {when, ""}, {status, statusTone}} {
+		for _, value := range []reportSpan{{name, ansiAccent}, {when, ""}, {status, statusTone}} {
 			for _, line := range wrapCells(value.text, display.width) {
 				fmt.Fprintln(&out, display.paint(line, value.tone))
 			}
@@ -118,26 +190,33 @@ func (r report) text(display textDisplay) string {
 	if display.panels && display.width >= 90 {
 		columns, cardWidth = 2, (display.width-2)/2
 	}
-	cards := r.cards()
+	cards := r.cards(display.panels)
 	for offset := 0; offset < len(cards); offset += columns {
 		fmt.Fprintln(&out)
 		left := cards[offset]
 		if !display.panels {
 			for _, line := range left.lines(display.width) {
-				fmt.Fprintln(&out, line.text)
+				fmt.Fprintln(&out, display.drawLine(line))
 			}
 			continue
 		}
 		leftLines := left.lines(cardWidth - 4)
 		if columns == 1 {
-			fmt.Fprintln(&out, strings.Join(display.frame(leftLines, cardWidth, len(leftLines)), "\n"))
+			fmt.Fprintln(&out, strings.Join(display.frame(leftLines, cardWidth), "\n"))
 			continue
 		}
 		rightLines := cards[offset+1].lines(cardWidth - 4)
-		height := max(len(leftLines), len(rightLines))
-		leftFrame, rightFrame := display.frame(leftLines, cardWidth, height), display.frame(rightLines, cardWidth, height)
-		for row, line := range leftFrame {
-			fmt.Fprintf(&out, "%s  %s\n", line, rightFrame[row])
+		leftFrame, rightFrame := display.frame(leftLines, cardWidth), display.frame(rightLines, cardWidth)
+		for row := 0; row < max(len(leftFrame), len(rightFrame)); row++ {
+			if row < len(leftFrame) {
+				out.WriteString(leftFrame[row])
+			} else {
+				out.WriteString(strings.Repeat(" ", cardWidth))
+			}
+			if row < len(rightFrame) {
+				out.WriteString("  " + rightFrame[row])
+			}
+			out.WriteByte('\n')
 		}
 	}
 	return out.String()
@@ -147,7 +226,7 @@ func (card reportCard) lines(width int) []reportLine {
 	var lines []reportLine
 	add := func(text, tone string) {
 		for _, line := range wrapCells(text, width) {
-			lines = append(lines, reportLine{line, tone})
+			lines = append(lines, reportLine{{line, tone}})
 		}
 	}
 	add(card.title, ansiTitle)
@@ -155,6 +234,14 @@ func (card reportCard) lines(width int) []reportLine {
 		lines = append(lines, reportLine{})
 		add(card.metric, ansiAccent)
 		add(card.caption, "")
+	}
+	if len(card.chart.values) != 0 {
+		lines = append(lines, nil)
+		lines = append(lines, card.chart.lines(width)...)
+	}
+	if len(card.trend) != 0 {
+		lines = append(lines, nil)
+		lines = append(lines, hashTrend(card.trend, width)...)
 	}
 	if len(card.rows) > 0 {
 		lines = append(lines, reportLine{})
@@ -172,7 +259,7 @@ func (card reportCard) lines(width int) []reportLine {
 			add(row.label, "")
 			indent := min(2, max(0, width-1))
 			for _, line := range wrapCells(row.value, width-indent) {
-				lines = append(lines, reportLine{text: strings.Repeat(" ", indent) + line})
+				lines = append(lines, reportLine{{text: strings.Repeat(" ", indent) + line}})
 			}
 			continue
 		}
@@ -181,7 +268,7 @@ func (card reportCard) lines(width int) []reportLine {
 			if index > 0 {
 				label = strings.Repeat(" ", labelWidth)
 			}
-			lines = append(lines, reportLine{text: label + "  " + value})
+			lines = append(lines, reportLine{{text: label + "  " + value}})
 		}
 	}
 	if card.problem != "" {
@@ -191,27 +278,62 @@ func (card reportCard) lines(width int) []reportLine {
 	return lines
 }
 
-func (display textDisplay) frame(lines []reportLine, width, height int) []string {
-	frame := make([]string, 0, height+2)
+func (display textDisplay) frame(lines []reportLine, width int) []string {
+	frame := make([]string, 0, len(lines)+2)
 	rule := strings.Repeat("─", width-2)
 	frame = append(frame, display.paint("╭"+rule+"╮", ansiBorder))
 	border := display.paint("│", ansiBorder)
-	for row := 0; row < height; row++ {
-		var line reportLine
-		if row < len(lines) {
-			line = lines[row]
-		}
-		padding := strings.Repeat(" ", max(0, width-4-cellWidth(line.text)))
-		frame = append(frame, border+" "+display.paint(line.text, line.tone)+padding+" "+border)
+	for _, line := range lines {
+		padding := strings.Repeat(" ", max(0, width-4-line.width()))
+		frame = append(frame, border+" "+display.drawLine(line)+padding+" "+border)
 	}
 	return append(frame, display.paint("╰"+rule+"╯", ansiBorder))
 }
 
 func (display textDisplay) paint(value, tone string) string {
 	if display.color && tone != "" && value != "" {
+		if color, ok := chartColors[tone]; ok {
+			switch {
+			case display.trueColor:
+				tone = color.trueColor
+			case display.color256:
+				tone = color.color256
+			default:
+				tone = color.basic
+			}
+			return tone + value + ansiReset
+		}
+		if display.trueColor {
+			switch tone {
+			case ansiAccent:
+				tone = "\x1b[1;38;2;112;230;215m"
+			case ansiMeasure:
+				tone = "\x1b[38;2;112;230;215m"
+			case ansiWait:
+				tone = "\x1b[38;2;174;161;247m"
+			case ansiTrack:
+				tone = "\x1b[38;2;104;124;144m"
+			}
+		}
 		return tone + value + ansiReset
 	}
 	return value
+}
+
+func (line reportLine) width() int {
+	width := 0
+	for _, span := range line {
+		width += cellWidth(span.text)
+	}
+	return width
+}
+
+func (display textDisplay) drawLine(line reportLine) string {
+	var rendered strings.Builder
+	for _, span := range line {
+		rendered.WriteString(display.paint(span.text, span.tone))
+	}
+	return rendered.String()
 }
 
 func cellWidth(value string) int { return uniseg.StringWidth(value) }
