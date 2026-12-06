@@ -156,8 +156,9 @@ func gradeNetwork(network networkResult) sectionVerdict {
 			headers = metricGrade(headers.Name, *network.BaselineRTTMS, tcpRTTScale)
 		}
 		upload = noMeasurement("Скорость отдачи")
+		coverage = noMeasurement("Доступность зеркал")
 	}
-	var regionalSpeeds []verdictMeasure
+	var regionalSpeeds, missingSpeeds []verdictMeasure
 	if network.Details != nil {
 		upload = rateGrade(upload.Name, network.Details.Upload.Transfer, uploadScale, sample.megabitsPerSecond)
 		if total := len(network.Details.Locations); total > 0 {
@@ -169,17 +170,20 @@ func gradeNetwork(network networkResult) sectionVerdict {
 				} else {
 					check.Reason = location.Error
 				}
-				if check.Grade != "" {
-					succeeded++
-				}
 				// Failed transfers affect coverage, without inventing a speed for them.
 				check.optional = true
-				regionalSpeeds = append(regionalSpeeds, check)
+				if check.Grade != "" {
+					succeeded++
+					regionalSpeeds = append(regionalSpeeds, check)
+				} else {
+					missingSpeeds = append(missingSpeeds, check)
+				}
 			}
 			coverage = coverageGrade(coverage.Name, succeeded, total)
 		}
 	}
-	return gradeSection("Сеть", append([]verdictMeasure{download, upload, headers, coverage}, regionalSpeeds...)...)
+	checks := append([]verdictMeasure{download, upload, headers, coverage}, missingSpeeds...)
+	return gradeSection("Сеть", append(checks, regionalSpeeds...)...)
 }
 
 func gradeIP(ip ipResult) sectionVerdict {

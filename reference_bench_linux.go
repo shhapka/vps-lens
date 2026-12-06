@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	testedcpu "github.com/shhapka/vps-lens/internal/tested/cpubench"
@@ -109,15 +110,16 @@ func throughputSample(rate, seconds, bytesPerUnit float64) sample {
 
 func checkBenchmarkNetwork(ctx context.Context, full bool, update progressUpdate) networkResult {
 	bench := netbench.Suite(ctx, netbench.SuiteOptions{Full: full, Progress: update.phase})
-	result := networkFromBenchmark(bench)
+	result := networkFromBenchmark(bench, full)
 	if ctx.Err() != nil {
 		result.Error = errorMessage(ctx.Err())
 	}
 	return result
 }
 
-func networkFromBenchmark(bench *netbench.Result) networkResult {
+func networkFromBenchmark(bench *netbench.Result, full bool) networkResult {
 	result := networkResult{Benchmark: bench, Details: &networkDetails{}}
+	attemptedDownloads := make(map[string]bool, len(bench.Pings))
 	for _, speed := range bench.Speeds {
 		probe := downloadResult{Target: speed.City + ", " + speed.CC + " · " + speed.ID, Error: speed.Error}
 		if speed.Error == "" && speed.Bytes > 0 && speed.Seconds > 0 && speed.Mbps > 0 {
@@ -131,6 +133,7 @@ func networkFromBenchmark(bench *netbench.Result) networkResult {
 			}
 			continue
 		}
+		attemptedDownloads[speed.ID] = true
 		// Keep the first successful download as the primary route, as the suite orders by RTT.
 		if result.Download == nil && probe.Download != nil {
 			result.downloadResult = probe
@@ -141,10 +144,45 @@ func networkFromBenchmark(bench *netbench.Result) networkResult {
 		}
 		result.Details.Locations = append(result.Details.Locations, networkLocation{Name: probe.Target, downloadResult: probe})
 	}
+	if full {
+		// Every configured mirror has an RTT result, including DNS failures.
+		for _, ping := range bench.Pings {
+			if attemptedDownloads[ping.ID] {
+				continue
+			}
+			location := networkLocation{
+				Name: ping.City + ", " + ping.CC + " · " + ping.ID,
+				downloadResult: downloadResult{
+					Target: ping.Host,
+					Error:  skippedMirrorReason(ping),
+				},
+			}
+			result.Details.Locations = append(result.Details.Locations, location)
+		}
+	}
 	if result.Download == nil {
 		result.Error = "загрузка не завершилась ни на одной выбранной точке"
 	}
 	return result
+}
+
+func skippedMirrorReason(ping netbench.Ping) string {
+	if ping.Recv > 0 {
+		return "замер загрузки не выполнен"
+	}
+	if reason, ok := strings.CutPrefix(ping.Error, "dns: "); ok {
+		if strings.Contains(strings.ToLower(reason), "timeout") {
+			return "тайм-аут DNS · " + reason
+		}
+		return "ошибка DNS · " + reason
+	}
+	if ping.Error != "" {
+		return "ошибка TCP · " + ping.Error
+	}
+	if ping.Sent > 0 {
+		return "точка не ответила на TCP-подключения"
+	}
+	return "замер TCP RTT не выполнен"
 }
 
 func checkBenchmarkIP(ctx context.Context, full bool, dpi string, update progressUpdate) ipResult {

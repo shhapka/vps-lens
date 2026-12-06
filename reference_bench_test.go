@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,7 +51,7 @@ func TestReferenceNetworkAndMonitoringOnLoopback(t *testing.T) {
 		t.Fatalf("loopback transfers did not complete: download=%+v upload=%+v", download, upload)
 	}
 	bench := &netbench.Result{Speeds: []netbench.Speed{download, upload}}
-	network := networkFromBenchmark(bench)
+	network := networkFromBenchmark(bench, false)
 	if network.Download == nil || network.Details.Upload.Transfer == nil || network.Download.Bytes != download.Bytes || network.Download.megabitsPerSecond() != download.Mbps || network.BaselineRTTMS == nil {
 		t.Fatalf("reference data was not preserved: %+v", network)
 	}
@@ -60,5 +61,49 @@ func TestReferenceNetworkAndMonitoringOnLoopback(t *testing.T) {
 	})
 	if len(monitor.CPU) == 0 || len(monitor.Targets) != 1 || monitor.Targets[0].Sent < 2 || monitor.Targets[0].LossPct != 0 {
 		t.Fatalf("missing monitoring results: %+v", monitor)
+	}
+}
+
+func TestFullBenchmarkCoverageIncludesSkippedDNSMirrors(t *testing.T) {
+	failed := map[string]string{
+		"fra-fdc":   "dns: lookup speedtest.fr8.fdcservers.net: i/o timeout",
+		"sin-simba": "dns: lookup speedtest-sg1.simba.sg: i/o timeout",
+	}
+	bench := &netbench.Result{}
+	for _, target := range netbench.Mirrors {
+		ping := netbench.Ping{ID: target.ID, City: target.City, CC: target.CC, Host: target.Host, Recv: 1}
+		if reason := failed[target.ID]; reason != "" {
+			ping.Recv, ping.Error = 0, reason
+		} else {
+			bench.Speeds = append(bench.Speeds, netbench.Speed{
+				ID: target.ID, City: target.City, CC: target.CC, Dir: "download",
+				Mbps: 600, Bytes: 75_000_000, Seconds: 1, IdleRTT: 8,
+			})
+		}
+		bench.Pings = append(bench.Pings, ping)
+	}
+	bench.Speeds = append(bench.Speeds, netbench.Speed{Dir: "upload", Mbps: 300, Bytes: 37_500_000, Seconds: 1})
+	network := networkFromBenchmark(bench, true)
+	if got := len(network.Details.Locations); got != 19 {
+		t.Fatalf("expected all 19 mirrors, got %d", got)
+	}
+	result := gradeNetwork(network)
+	if result.Grade != gradeB || result.Checks[3].Name != "Доступность зеркал" || result.Checks[3].Value != "17 из 19 точек" || result.Checks[3].Grade != gradeB {
+		t.Fatalf("expected failed DNS attempts to affect coverage: %+v", result)
+	}
+	for _, check := range result.Checks[4:6] {
+		if check.Grade != "" || !strings.Contains(check.Reason, "тайм-аут DNS") {
+			t.Errorf("the verdict must give the reason and omit the speed grade: %+v", check)
+		}
+	}
+	text := (textDisplay{width: 110}).renderVerdict(&runVerdict{Sections: []sectionVerdict{result}})
+	for _, marker := range []string{"17 из 19 точек", "Frankfurt, DE · fra-fdc · Нет замера · тайм-аут DNS", "Singapore, SG · sin-simba · Нет замера · тайм-аут DNS"} {
+		if !strings.Contains(text, marker) {
+			t.Errorf("verdict hides %q: %s", marker, text)
+		}
+	}
+	quickBench := &netbench.Result{Pings: bench.Pings, Speeds: bench.Speeds[:2]}
+	if quick := networkFromBenchmark(quickBench, false); len(quick.Details.Locations) != 2 {
+		t.Fatalf("quick run included mirrors without a scheduled download: %+v", quick.Details)
 	}
 }

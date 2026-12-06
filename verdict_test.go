@@ -137,7 +137,8 @@ func TestNetworkVerdictUsesEachLocationDownload(t *testing.T) {
 
 	network.Details.Locations[1].downloadResult = downloadResult{Error: "истекло время ожидания"}
 	result = gradeNetwork(network)
-	if result.Grade != gradeC || !slices.Equal(result.Limiting, []string{"Сингапур, SG"}) || result.Checks[3].Grade != gradeB || result.Checks[5].Grade != "" {
+	missing := result.Checks[4]
+	if result.Grade != gradeC || !slices.Equal(result.Limiting, []string{"Сингапур, SG"}) || result.Checks[3].Grade != gradeB || missing.Name != "Ашберн, US" || missing.Grade != "" || missing.Reason != "истекло время ожидания" {
 		t.Fatalf("expected the failed attempt to affect coverage and not have a speed grade: %+v", result)
 	}
 }

@@ -18,7 +18,7 @@ import (
 	"github.com/shhapka/vps-lens/internal/tested/sysinfo"
 )
 
-const version = "0.3.1"
+const version = "0.3.2"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
