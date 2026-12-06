@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -75,7 +75,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		encoder.SetIndent("", "  ")
 		err = encoder.Encode(result)
 	} else {
-		_, err = io.WriteString(out, result.text())
+		_, err = io.WriteString(out, result.text(reportDisplay(out)))
 	}
 	if err != nil {
 		fmt.Fprintln(errOut, "Не удалось вывести отчёт —", err)
