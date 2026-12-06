@@ -56,6 +56,7 @@ var (
 	locationScale  = gradeScale{"Мбит/с", 1, [3]float64{200, 100, 30}, false}
 	uploadScale    = gradeScale{"Мбит/с", 1, [3]float64{250, 100, 30}, false}
 	responseScale  = gradeScale{"мс", 1, [3]float64{150, 300, 600}, true}
+	tcpRTTScale    = gradeScale{"мс", 1, [3]float64{50, 120, 240}, true}
 )
 
 func buildVerdict(result report) *runVerdict {
@@ -67,6 +68,9 @@ func buildVerdict(result report) *runVerdict {
 			gradeNetwork(result.Network),
 			gradeIP(result.IP),
 		},
+	}
+	if result.BenchmarkReference != "" {
+		verdict.Scale = "v3"
 	}
 	var worst grade
 	for _, section := range verdict.Sections {
@@ -121,11 +125,15 @@ func gradeCPU(cpu cpuResult) sectionVerdict {
 }
 
 func gradeDisk(disk diskResult) sectionVerdict {
+	writeLabel := "Запись 4 КиБ с синхронизацией, p95"
+	if disk.Benchmark != nil && disk.RandomWrite != nil && !disk.RandomWrite.Sync {
+		writeLabel = "Запись 4 КиБ QD1, p95"
+	}
 	return gradeSection("Диск",
 		rateGrade("Последовательное чтение", disk.Read, diskSpeedScale, sample.mibPerSecond),
 		rateGrade("Последовательная запись", disk.Write, diskSpeedScale, sample.mibPerSecond),
 		latencyGrade("Чтение 4 КиБ, p95", disk.RandomRead, diskReadScale),
-		latencyGrade("Запись 4 КиБ с синхронизацией, p95", disk.RandomWrite, diskWriteScale),
+		latencyGrade(writeLabel, disk.RandomWrite, diskWriteScale),
 	)
 }
 
@@ -136,6 +144,13 @@ func gradeNetwork(network networkResult) sectionVerdict {
 		headers = metricGrade(headers.Name, *network.ResponseMS, responseScale)
 	}
 	upload, coverage := noMeasurement("Отдача в Cloudflare"), noMeasurement("Доступность локаций")
+	if network.Benchmark != nil {
+		headers = noMeasurement("TCP RTT p50 до основной точки")
+		if network.BaselineRTTMS != nil {
+			headers = metricGrade(headers.Name, *network.BaselineRTTMS, tcpRTTScale)
+		}
+		upload = noMeasurement("Скорость отдачи")
+	}
 	var regionalSpeeds []verdictMeasure
 	if network.Details != nil {
 		upload = rateGrade(upload.Name, network.Details.Upload.Transfer, uploadScale, sample.megabitsPerSecond)

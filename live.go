@@ -96,7 +96,10 @@ func (live *liveReport) show(result report, test testChoice) {
 	if live == nil {
 		return
 	}
-	card := result.cards(live.display.panels)[test-1]
+	live.showCard(result.cards(live.display.panels)[test-1])
+}
+
+func (live *liveReport) showCard(card reportCard) {
 	live.mu.Lock()
 	defer live.mu.Unlock()
 	if live.display.color {

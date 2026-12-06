@@ -6,6 +6,7 @@ import (
 	"unicode"
 
 	"github.com/rivo/uniseg"
+	testedreport "github.com/shhapka/vps-lens/internal/tested/report"
 )
 
 const (
@@ -31,13 +32,14 @@ type textDisplay struct {
 }
 
 type reportCard struct {
-	title   string
-	metric  string
-	caption string
-	rows    []reportField
-	chart   reportChart
-	trend   []float64
-	problem string
+	title      string
+	metric     string
+	caption    string
+	rows       []reportField
+	chart      reportChart
+	trend      []float64
+	problem    string
+	benchmarks []testedreport.Table
 }
 
 type reportField struct{ label, value string }
@@ -60,11 +62,6 @@ func (r report) cards(graphical bool) [4]reportCard {
 		hashRates = append(hashRates, chartDatum{fmt.Sprintf("×%d", measurement.Workers), value, rate, ansiMeasure})
 		if measurement.Workers == 1 {
 			cpu.metric, cpu.caption = value, "SHA-256 · 1 поток"
-			if graphical && r.CPU.Error == "" {
-				for _, bytes := range measurement.windows {
-					cpu.trend = append(cpu.trend, newSample(bytes, cpuWindow).mibPerSecond())
-				}
-			}
 		} else if !graphical {
 			cpu.rows = append(cpu.rows, reportField{fmt.Sprintf("SHA-256 ×%d", measurement.Workers), value})
 		}
@@ -166,12 +163,16 @@ func (r report) cards(graphical bool) [4]reportCard {
 		ip.rows = append(ip.rows, reportField{"Сервис", r.IP.Target})
 		appendIPDetails(&ip, r.IP.Family, &r.IP.ipProbe)
 	}
-	return [4]reportCard{cpu, disk, network, ip}
+	cards := [4]reportCard{cpu, disk, network, ip}
+	attachReferenceTables(r, &cards)
+	return cards
 }
 
 func (r report) title() string {
 	name := "VPS Lens " + r.Version
-	if r.Profile == "full" && r.plan.only == testAll {
+	if r.Profile == "long" {
+		name += " · Длительный мониторинг"
+	} else if r.Profile == "full" && r.plan.only == testAll {
 		name += " · Полный прогон"
 	}
 	return name
@@ -180,7 +181,7 @@ func (r report) title() string {
 func (r report) status() (string, string) {
 	completed := r.completedChecks()
 	total := r.plan.count()
-	status := fmt.Sprintf("Выполнено %d из 4 проверок.", completed)
+	status := fmt.Sprintf("Выполнено %d из %d проверок.", completed, total)
 	if total == 1 {
 		status = "Проверка выполнена."
 		if completed == 0 {
@@ -222,6 +223,13 @@ func (r report) text(display textDisplay) string {
 	cards := allCards[:]
 	if total == 1 {
 		cards = cards[r.plan.only-1 : r.plan.only]
+	}
+	if r.System != nil {
+		cards = append([]reportCard{referenceSystemCard(r.System)}, cards...)
+		columns, cardWidth = 1, display.width
+	}
+	if r.plan.monitor {
+		cards = append(cards, referenceMonitorCard(r))
 	}
 	for offset := 0; offset < len(cards); offset += columns {
 		fmt.Fprintln(&out)
@@ -303,6 +311,10 @@ func (card reportCard) lines(width int) []reportLine {
 			}
 			lines = append(lines, reportLine{{text: label + "  " + value}})
 		}
+	}
+	for _, table := range card.benchmarks {
+		lines = append(lines, nil)
+		lines = append(lines, benchmarkTableLines(table, width)...)
 	}
 	if card.problem != "" {
 		lines = append(lines, reportLine{})

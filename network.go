@@ -10,6 +10,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	testedip "github.com/shhapka/vps-lens/internal/tested/ipcheck"
+	"github.com/shhapka/vps-lens/internal/tested/netbench"
 )
 
 const (
@@ -33,7 +36,9 @@ type downloadResult struct {
 
 type networkResult struct {
 	downloadResult
-	Details *networkDetails `json:"full,omitempty"`
+	Details       *networkDetails  `json:"full,omitempty"`
+	Benchmark     *netbench.Result `json:"benchmarks,omitempty"`
+	BaselineRTTMS *float64         `json:"tcp_rtt_ms,omitempty"`
 }
 
 type ipProbe struct {
@@ -46,8 +51,9 @@ type ipProbe struct {
 
 type ipResult struct {
 	ipProbe
-	IPv4 *ipProbe `json:"ipv4,omitempty"`
-	IPv6 *ipProbe `json:"ipv6,omitempty"`
+	IPv4      *ipProbe         `json:"ipv4,omitempty"`
+	IPv6      *ipProbe         `json:"ipv6,omitempty"`
+	Benchmark *testedip.Result `json:"benchmarks,omitempty"`
 }
 
 func checkNetwork(ctx context.Context, target *url.URL) networkResult {

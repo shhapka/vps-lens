@@ -1,10 +1,16 @@
 package main
 
-import "time"
+import (
+	"time"
+
+	testedlong "github.com/shhapka/vps-lens/internal/tested/long"
+	"github.com/shhapka/vps-lens/internal/tested/sysinfo"
+)
 
 type sample struct {
-	Bytes      int64   `json:"bytes"`
-	DurationMS float64 `json:"duration_ms"`
+	Bytes        int64    `json:"bytes"`
+	DurationMS   float64  `json:"duration_ms"`
+	MeasuredMbps *float64 `json:"measured_mbps,omitempty"`
 }
 
 func newSample(bytes int64, elapsed time.Duration) sample {
@@ -20,20 +26,27 @@ func (s sample) mibPerSecond() float64 {
 }
 
 func (s sample) megabitsPerSecond() float64 {
+	if s.MeasuredMbps != nil {
+		return *s.MeasuredMbps
+	}
 	return float64(s.Bytes) * 8 / (s.DurationMS / 1000) / 1_000_000
 }
 
 type report struct {
-	SchemaVersion int           `json:"schema_version"`
-	Version       string        `json:"version"`
-	Profile       string        `json:"profile,omitempty"`
-	StartedAt     time.Time     `json:"started_at"`
-	CPU           cpuResult     `json:"cpu,omitzero"`
-	Disk          diskResult    `json:"disk,omitzero"`
-	Network       networkResult `json:"network,omitzero"`
-	IP            ipResult      `json:"ip,omitzero"`
-	Verdict       *runVerdict   `json:"verdict,omitempty"`
-	plan          testPlan
+	SchemaVersion      int                `json:"schema_version"`
+	Version            string             `json:"version"`
+	Profile            string             `json:"profile,omitempty"`
+	StartedAt          time.Time          `json:"started_at"`
+	BenchmarkReference string             `json:"benchmark_reference,omitempty"`
+	System             *sysinfo.Info      `json:"system,omitempty"`
+	CPU                cpuResult          `json:"cpu,omitzero"`
+	Disk               diskResult         `json:"disk,omitzero"`
+	Network            networkResult      `json:"network,omitzero"`
+	IP                 ipResult           `json:"ip,omitzero"`
+	Monitoring         *testedlong.Result `json:"monitoring,omitempty"`
+	MonitoringError    string             `json:"monitoring_error,omitempty"`
+	Verdict            *runVerdict        `json:"verdict,omitempty"`
+	plan               testPlan
 }
 
 func (r report) completedChecks() int {
@@ -45,6 +58,9 @@ func (r report) completedChecks() int {
 		if r.plan.includes(test.choice) && test.error == "" {
 			completed++
 		}
+	}
+	if r.plan.monitor && r.Monitoring != nil && r.MonitoringError == "" {
+		completed++
 	}
 	return completed
 }

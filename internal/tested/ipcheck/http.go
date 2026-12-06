@@ -1,0 +1,114 @@
+package ipcheck
+
+import (
+	"context"
+	"crypto/tls"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// BrowserUA is used for service probes: several services serve different pages to bots.
+const BrowserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+type resp struct {
+	Status int
+	Body   string
+	URL    string // final URL after redirects
+	Header http.Header
+	Ms     float64
+}
+
+func newClient(network string, follow bool) *http.Client {
+	d := &net.Dialer{Timeout: 6 * time.Second}
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return d.DialContext(ctx, network, addr)
+		},
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:     true,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		MaxIdleConnsPerHost:   4,
+	}
+	c := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	if !follow {
+		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	return c
+}
+
+var (
+	client4        = newClient("tcp4", true)
+	client4NoRedir = newClient("tcp4", false)
+	client6        = newClient("tcp6", true)
+)
+
+type reqOpt struct {
+	method  string
+	body    string
+	headers map[string]string
+	browser bool
+	noRedir bool
+	limit   int64
+	v6      bool
+}
+
+func fetch(ctx context.Context, url string, o reqOpt) (*resp, error) {
+	m := o.method
+	if m == "" {
+		m = http.MethodGet
+	}
+	var body io.Reader
+	if o.body != "" {
+		body = strings.NewReader(o.body)
+	}
+	req, err := http.NewRequestWithContext(ctx, m, url, body)
+	if err != nil {
+		return nil, err
+	}
+	if o.browser {
+		req.Header.Set("User-Agent", BrowserUA)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	} else {
+		req.Header.Set("User-Agent", "curl/8.5.0")
+		req.Header.Set("Accept", "*/*")
+	}
+	for k, v := range o.headers {
+		req.Header.Set(k, v)
+	}
+	c := client4
+	if o.noRedir {
+		c = client4NoRedir
+	}
+	if o.v6 {
+		c = client6
+	}
+	t := time.Now()
+	r, err := c.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Body.Close()
+	lim := o.limit
+	if lim == 0 {
+		lim = 2 << 20
+	}
+	b, _ := io.ReadAll(io.LimitReader(r.Body, lim))
+	return &resp{Status: r.StatusCode, Body: string(b), URL: r.Request.URL.String(), Header: r.Header, Ms: float64(time.Since(t).Microseconds()) / 1000}, nil
+}
+
+// ParseTrace parses Cloudflare /cdn-cgi/trace key=value output.
+func ParseTrace(s string) map[string]string {
+	m := map[string]string{}
+	for _, l := range strings.Split(s, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(l), "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}

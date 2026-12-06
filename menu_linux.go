@@ -21,8 +21,9 @@ const (
 )
 
 type testPlan struct {
-	only testChoice
-	full bool
+	only    testChoice
+	full    bool
+	monitor bool
 }
 
 func (plan testPlan) includes(test testChoice) bool {
@@ -31,6 +32,9 @@ func (plan testPlan) includes(test testChoice) bool {
 
 func (plan testPlan) count() int {
 	if plan.only == testAll {
+		if plan.monitor {
+			return 5
+		}
 		return 4
 	}
 	return 1
@@ -44,12 +48,13 @@ type menuTest struct {
 }
 
 var testMenu = [...]menuTest{
-	{"Быстрый прогон", "Все четыре проверки", "≈3–12 с", testPlan{}},
-	{"Полный прогон", "Расширенные диск, сеть и IP", "≈10–45 с", testPlan{full: true}},
-	{"Процессор", "SHA-256 и CPU steal", "≈1–3 с", testPlan{only: testCPU}},
-	{"Диск", "Последовательный и случайный доступ", "≈2–12 с", testPlan{only: testDisk, full: true}},
-	{"Сеть", "Локации и отдача", "≈6–35 с", testPlan{only: testNetwork, full: true}},
-	{"Публичный IP", "IPv4, IPv6 и ASN", "≈1–8 с", testPlan{only: testIP, full: true}},
+	{"Быстрый прогон", "CPU, диск, сеть и IP", "≈30–60 с", testPlan{}},
+	{"Полный прогон", "Нагрузка CPU, диск, все зеркала и IP", "≈3–6 мин", testPlan{full: true}},
+	{"Процессор", "SHA-256, AES-GCM и решето простых чисел", "≈8–12 с", testPlan{only: testCPU}},
+	{"Диск", "O_DIRECT, QD1 и QD16", "≈30–90 с", testPlan{only: testDisk, full: true}},
+	{"Сеть", "19 зеркал, скорость и задержка под нагрузкой", "≈2–4 мин", testPlan{only: testNetwork, full: true}},
+	{"Публичный IP", "Гео, ASN, DNSBL и доступность сервисов", "≈10–35 с", testPlan{only: testIP, full: true}},
+	{"Длительный прогон", "Полный тест и мониторинг CPU и сети", "≈2 ч + прогон", testPlan{full: true, monitor: true}},
 }
 
 func chooseTest(ctx context.Context, out io.Writer, display textDisplay) (testPlan, bool, error) {
@@ -126,8 +131,12 @@ func (display textDisplay) renderMenu() string {
 				{text: strings.Repeat(" ", gap)}, {text: item.duration, tone: ansiMeasure},
 			})
 		} else {
-			for _, row := range wrapCells(key+label+" · "+item.duration, inner) {
+			for _, row := range wrapCells(key+label, inner) {
 				lines = append(lines, reportLine{{text: row}})
+			}
+			indent := min(3, max(0, inner-1))
+			for _, row := range wrapCells(item.duration, inner-indent) {
+				lines = append(lines, reportLine{{text: strings.Repeat(" ", indent) + row, tone: ansiMeasure}})
 			}
 		}
 		if inline != "" {

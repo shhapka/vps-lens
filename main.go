@@ -12,9 +12,13 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	testedlong "github.com/shhapka/vps-lens/internal/tested/long"
+	"github.com/shhapka/vps-lens/internal/tested/netbench"
+	"github.com/shhapka/vps-lens/internal/tested/sysinfo"
 )
 
-const version = "0.2.2"
+const version = "0.3.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -26,10 +30,14 @@ func main() {
 func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	flags := flag.NewFlagSet("vps-lens", flag.ContinueOnError)
 	flags.SetOutput(errOut)
-	diskDir := flags.String("disk-dir", ".", "каталог для временного файла теста диска")
-	networkURL := flags.String("network-url", defaultNetworkURL, "HTTP(S)-адрес для загрузки 8 МиБ")
+	diskDir := flags.String("disk-dir", "", "каталог для временного файла теста диска")
+	networkURL := flags.String("network-url", "", "заменить стандартную загрузку замером через указанный HTTP(S)-адрес")
 	ipURL := flags.String("ip-url", "", "HTTP(S)-адрес для одной проверки IP. По умолчанию проверяются IPv4 и IPv6")
 	full := flags.Bool("full", false, "полная проверка с расширенными тестами диска, сети и IP")
+	monitor := flags.Bool("long", false, "полный прогон и длительный мониторинг CPU и сети")
+	duration := flags.Duration("duration", 2*time.Hour, "продолжительность мониторинга в режиме --long")
+	dpi := flags.Bool("dpi", false, "выполнить проверку фильтрации при IP-проверке")
+	noDPI := flags.Bool("no-dpi", false, "отключить автоматическую проверку фильтрации для российского IP")
 	jsonOutput := flags.Bool("json", false, "вывести отчёт в JSON")
 	showVersion := flags.Bool("version", false, "показать версию")
 	flags.Usage = func() {
@@ -51,7 +59,11 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(out, "VPS Lens", version)
 		return 0
 	}
-	plan := testPlan{full: *full}
+	if (*dpi && *noDPI) || *duration <= 0 {
+		fmt.Fprintln(errOut, "Укажи положительную длительность и один режим проверки DPI.")
+		return 2
+	}
+	plan := testPlan{full: *full || *monitor, monitor: *monitor}
 	display := reportDisplay(out)
 	if len(args) == 0 && display.terminal {
 		var proceed bool
@@ -66,10 +78,14 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		}
 	}
 
-	networkTarget, err := endpoint(*networkURL)
-	if err != nil {
-		fmt.Fprintln(errOut, "--network-url —", err)
-		return 2
+	var networkTarget *url.URL
+	var err error
+	if *networkURL != "" {
+		networkTarget, err = endpoint(*networkURL)
+		if err != nil {
+			fmt.Fprintln(errOut, "--network-url —", err)
+			return 2
+		}
 	}
 	var ipTarget *url.URL
 	if *ipURL != "" {
@@ -81,29 +97,38 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	}
 
 	result := report{
-		SchemaVersion: 1,
-		Version:       version,
-		StartedAt:     time.Now().UTC(),
-		plan:          plan,
+		SchemaVersion:      1,
+		Version:            version,
+		StartedAt:          time.Now().UTC(),
+		BenchmarkReference: benchmarkReference,
+		plan:               plan,
 	}
-	if plan.full {
+	if plan.monitor {
+		result.Profile = "long"
+	} else if plan.full {
 		result.Profile = "full"
 	}
 	var live *liveReport
 	if display.terminal && !*jsonOutput {
 		live = startLiveReport(result, display, out)
 	}
+	result.System = sysinfo.Collect(ctx)
+	if live != nil {
+		live.showCard(referenceSystemCard(result.System))
+	}
 	if plan.includes(testCPU) {
-		result.CPU = checkCPU(ctx, live.start("Процессор"))
+		result.CPU = checkBenchmarkCPU(ctx, plan.full, result.System, live.start("Процессор"))
 		live.show(result, testCPU)
 	}
 	if plan.includes(testDisk) {
-		result.Disk = checkDisk(ctx, *diskDir, plan.full, live.start("Диск"))
+		result.Disk = checkBenchmarkDisk(ctx, *diskDir, plan.full, result.System.RAMBytes, live.start("Диск"))
 		live.show(result, testDisk)
 	}
 	if plan.includes(testNetwork) {
 		update := live.start("Сеть")
-		if plan.full {
+		if networkTarget == nil {
+			result.Network = checkBenchmarkNetwork(ctx, plan.full, update)
+		} else if plan.full {
 			result.Network = checkFullNetwork(ctx, networkTarget, regionalMirrors, &uploadEndpoint, update)
 		} else {
 			update.phase("Загрузка · " + networkTarget.Hostname())
@@ -113,19 +138,40 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	}
 	if plan.includes(testIP) {
 		update := live.start("Публичный IP")
-		phase := "IPv4 и IPv6"
 		if ipTarget != nil {
-			phase = ipTarget.Hostname()
+			update.phase(ipTarget.Hostname())
+			result.IP = checkIP(ctx, ipTarget)
+		} else {
+			mode := "auto"
+			if *dpi {
+				mode = "on"
+			} else if *noDPI {
+				mode = "off"
+			}
+			result.IP = checkBenchmarkIP(ctx, plan.full, mode, update)
 		}
-		update.phase(phase)
-		result.IP = checkIP(ctx, ipTarget)
 		if plan.full && result.IP.Error == "" {
 			update.phase("PTR, префиксы и ASN")
 			enrichIP(ctx, &result.IP, net.DefaultResolver)
 		}
 		live.show(result, testIP)
 	}
-	if result.Profile == "full" && plan.only == testAll {
+	if plan.monitor {
+		if ctx.Err() == nil {
+			update := live.start("Мониторинг")
+			update.phase("До " + duration.String())
+			result.Monitoring = testedlong.Run(ctx, testedlong.Options{
+				Duration: *duration, Targets: netbench.LongTargets(result.Network.Benchmark), Progress: update.phase,
+			})
+		}
+		if ctx.Err() != nil {
+			result.MonitoringError = errorMessage(ctx.Err())
+		}
+		if live != nil {
+			live.showCard(referenceMonitorCard(result))
+		}
+	}
+	if plan.full && plan.only == testAll {
 		result.Verdict = buildVerdict(result)
 	}
 	if *jsonOutput {
