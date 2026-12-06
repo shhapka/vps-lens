@@ -28,15 +28,15 @@ type catalogTest struct {
 }
 
 var testCatalog = [...]catalogTest{
-	{"ip-region", menuItem{"IP Region", "Геобазы и регионы сервисов по IPv4 и IPv6", "≈40 с"}, 3 * time.Minute, upstreamCheck(ipRegionTool)},
-	{"geoblock", menuItem{"Censorcheck · геоблок", "Доступность зарубежных сайтов", "≈1–2 мин"}, 5 * time.Minute, upstreamCheck(geoBlockTool)},
-	{"dpi", menuItem{"Censorcheck · DPI", "DNS, Telegram и доступность сайтов", "≈2–3 мин"}, 7 * time.Minute, upstreamCheck(dpiTool)},
+	{"ip-region", menuItem{"IP Region", "Геобазы и регионы сервисов по IPv4 и IPv6", "≈5–35 с"}, time.Minute, checkCatalogIPRegion},
+	{"geoblock", menuItem{"Censorcheck · геоблок", "Доступность зарубежных сайтов", "≈10–45 с"}, 2 * time.Minute, checkCatalogGeoBlock},
+	{"dpi", menuItem{"Censorcheck · DPI", "DNS, Telegram и доступность сайтов", "≈5–30 с"}, time.Minute, checkCatalogDPI},
 	{"tlab", menuItem{"Фильтрация сайтов · TLab", "DNS, TLS и ответы HTTP", "≈10–45 с"}, 2 * time.Minute, checkWebsiteFiltering},
 	{"iperf3-ru", menuItem{"iPerf3 · Россия", "Загрузка и отдача до пяти городов", "≈2–4 мин"}, 6 * time.Minute, checkRussianIPerf},
-	{"yabs", menuItem{"YABS", "Система, fio и iPerf3", "≈5–12 мин"}, 25 * time.Minute, upstreamCheck(yabsTool)},
-	{"ip-check-place", menuItem{"IP Check Place", "Доступ к стримингам и AI-сервисам", "≈1–3 мин"}, 7 * time.Minute, upstreamCheck(ipQualityTool)},
-	{"bench", menuItem{"bench.sh", "Система, запись на диск и Ookla", "≈3–5 мин"}, 12 * time.Minute, upstreamCheck(benchTool)},
-	{"ipquality", menuItem{"IPQuality", "Тип IP, базы риска, DNSBL и порт 25", "≈1–3 мин"}, 7 * time.Minute, upstreamCheck(ipQualityTool)},
+	{"yabs", menuItem{"YABS", "Система, CPU, смешанная нагрузка диска и сеть", "≈30–90 с"}, 25 * time.Minute, checkCatalogYABS},
+	{"ip-check-place", menuItem{"IP Check Place", "Доступ к стримингам и AI-сервисам", "≈5–35 с"}, time.Minute, checkCatalogIPAccess},
+	{"bench", menuItem{"bench.sh", "Система, три замера записи и международная сеть", "≈20–75 с"}, 3 * time.Minute, checkCatalogBench},
+	{"ipquality", menuItem{"IPQuality", "Тип IP, данные о репутации, DNSBL и порт 25", "≈5–35 с"}, time.Minute, checkCatalogIPQuality},
 	{"sysbench-cpu", menuItem{"sysbench CPU", "Бенчмарк одного потока", "≈10–15 с"}, time.Minute, checkSysbenchCPU},
 	{"ping-map", menuItem{"Пинг-карта", "Задержка и потери из разных стран", "≈15–60 с"}, 75 * time.Second, checkIncomingPing},
 	{"ssh-ru", menuItem{"Доступность SSH из России", "Проверка TCP-порта с российских узлов", "≈15–60 с"}, 75 * time.Second, checkIncomingSSH},
@@ -117,23 +117,11 @@ func runCatalog(ctx context.Context, selected []int, options catalogOptions, dis
 	if !jsonOutput {
 		live = beginLiveReport(title, result.StartedAt, len(selected), display, out)
 	}
-	// Both menu entries use the same upstream IPQuality command.
-	var ipQuality *catalogResult
 	completed := 0
 	for _, index := range selected {
 		test := testCatalog[index]
 		update := live.start(test.label)
-		var item catalogResult
-		if test.id == "ipquality" && ipQuality != nil && ipQuality.Status == catalogCompleted && ctx.Err() == nil {
-			item = *ipQuality
-			item.ID, item.Name, item.TimeMS = test.id, test.label, 0
-			item.Output = "Результат того же замера, что и в IP Check Place.\n\n" + item.Output
-		} else {
-			item = executeCatalogTest(ctx, test, options, update)
-		}
-		if test.id == "ip-check-place" {
-			ipQuality = &item
-		}
+		item := executeCatalogTest(ctx, test, options, update)
 		if item.Status == catalogCompleted {
 			completed++
 		}

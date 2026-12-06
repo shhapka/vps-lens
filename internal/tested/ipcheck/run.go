@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -13,9 +12,10 @@ import (
 
 // Options controls the IP section.
 type Options struct {
-	Full     bool
-	DPI      string // auto (only for RU IPs), on, off
-	Progress func(string)
+	Full         bool
+	DPI          string // auto (only for RU IPs), on, off
+	SkipServices bool
+	Progress     func(string)
 }
 
 // Run collects identity, geolocation, flags, service regions, DNSBL and (optionally) DPI.
@@ -35,9 +35,12 @@ func Run(ctx context.Context, o Options) *Result {
 		return r
 	}
 
-	p("geolocation databases, service regions, DNSBL, DTIH")
+	if o.SkipServices {
+		p("geolocation databases, DNSBL, DTIH")
+	} else {
+		p("geolocation databases, service regions, DNSBL, DTIH")
+	}
 	var wg sync.WaitGroup
-	var mu sync.Mutex
 	var dtihEntries []dtihEntry
 	var dtihErr error
 	wg.Add(1)
@@ -47,38 +50,14 @@ func Run(ctx context.Context, o Options) *Result {
 		defer cancel()
 		dtihEntries, dtihErr = FetchDTIH(c)
 	}()
-	// geo databases
-	for _, s := range GeoSources {
-		if s.full && !o.Full {
-			continue
-		}
-		wg.Add(1)
-		go func(s geoSource) {
-			defer wg.Done()
-			c, cancel := context.WithTimeout(ctx, 12*time.Second)
-			defer cancel()
-			g := s.fn(c, "")
-			mu.Lock()
-			r.Geo = append(r.Geo, g)
-			mu.Unlock()
-		}(s)
-	}
-	// services
-	for _, s := range ServiceProbes {
-		if s.full && !o.Full {
-			continue
-		}
-		wg.Add(1)
-		go func(s serviceProbe) {
-			defer wg.Done()
-			c, cancel := context.WithTimeout(ctx, 15*time.Second)
-			defer cancel()
-			sv := s.fn(c)
-			sv.Name = s.name
-			mu.Lock()
-			r.Services = append(r.Services, sv)
-			mu.Unlock()
-		}(s)
+	ipv6 := r.IPv4 == ""
+	wg.Go(func() {
+		r.Geo = collectGeo(withIPv6(ctx, ipv6), "", o.Full)
+	})
+	if !o.SkipServices {
+		wg.Go(func() {
+			r.Services = ProbeServices(ctx, ipv6, o.Full)
+		})
 	}
 	// rDNS + DNSBL
 	if r.IPv4 != "" {
@@ -88,24 +67,17 @@ func Run(ctx context.Context, o Options) *Result {
 			c, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			if names, err := net.DefaultResolver.LookupAddr(c, r.IPv4); err == nil && len(names) > 0 {
-				mu.Lock()
 				r.RDNS = strings.TrimSuffix(names[0], ".")
-				mu.Unlock()
 			}
 		}()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			b := CheckDNSBL(ctx, r.IPv4, o.Full)
-			mu.Lock()
-			r.DNSBL = b
-			mu.Unlock()
+			r.DNSBL = CheckDNSBL(ctx, r.IPv4, o.Full)
 		}()
 	}
 	wg.Wait()
 
-	sort.SliceStable(r.Geo, func(i, j int) bool { return geoOrder(r.Geo[i].Source) < geoOrder(r.Geo[j].Source) })
-	sort.SliceStable(r.Services, func(i, j int) bool { return svcOrder(r.Services[i].Name) < svcOrder(r.Services[j].Name) })
 	Aggregate(r)
 
 	if dtihErr != nil {
@@ -198,22 +170,64 @@ func Aggregate(r *Result) {
 	}
 }
 
-func geoOrder(s string) int {
-	for i, g := range GeoSources {
-		if g.name == s {
-			return i
-		}
+// LookupGeo checks the egress address of one IP family against the GeoIP providers.
+func LookupGeo(ctx context.Context, address netip.Addr, full bool) []Geo {
+	address = address.Unmap()
+	if !address.IsValid() {
+		return nil
 	}
-	return 99
+	return collectGeo(withIPv6(ctx, address.Is6()), address.String(), full)
 }
 
-func svcOrder(s string) int {
-	for i, g := range ServiceProbes {
-		if g.name == s {
-			return i
+func collectGeo(ctx context.Context, address string, full bool) []Geo {
+	sources := make([]geoSource, 0, len(GeoSources))
+	for _, source := range GeoSources {
+		if !source.full || full {
+			sources = append(sources, source)
 		}
 	}
-	return 99
+	result := make([]Geo, len(sources))
+	var wg sync.WaitGroup
+	for index, source := range sources {
+		wg.Go(func() {
+			query, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			reading := source.fn(query, address)
+			if address != "" && reading.Error == "" && reading.IP != "" {
+				reply, err := netip.ParseAddr(reading.IP)
+				if err != nil || reply.Unmap().String() != address {
+					reading.Error = "источник вернул другой IP"
+				}
+			}
+			result[index] = reading
+		})
+	}
+	wg.Wait()
+	return result
+}
+
+// ProbeServices measures service reachability and region over a chosen IP family.
+func ProbeServices(ctx context.Context, ipv6, full bool) []Service {
+	ctx = withIPv6(ctx, ipv6)
+	probes := make([]serviceProbe, 0, len(ServiceProbes))
+	for _, probe := range ServiceProbes {
+		if !probe.full || full {
+			probes = append(probes, probe)
+		}
+	}
+	result := make([]Service, len(probes))
+	var wg sync.WaitGroup
+	for index, probe := range probes {
+		wg.Go(func() {
+			query, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			service := probe.fn(query)
+			service.Name = probe.name
+			result[index] = service
+		})
+	}
+	wg.Wait()
+	return result
 }
 
 // publicIPs asks Cloudflare's trace endpoint over IPv4 and IPv6 separately.
@@ -242,9 +256,18 @@ func publicIPs(ctx context.Context) (v4, v6 string) {
 		defer wg.Done()
 		c, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		if r, err := fetch(c, "https://[2606:4700:4700::1111]/cdn-cgi/trace", reqOpt{v6: true}); err == nil && r.Status == 200 {
+		trace, stopTrace := context.WithTimeout(c, 2500*time.Millisecond)
+		r, err := fetch(trace, "https://[2606:4700:4700::1111]/cdn-cgi/trace", reqOpt{v6: true})
+		stopTrace()
+		if err == nil && r.Status == 200 {
 			if ip := ParseTrace(r.Body)["ip"]; net.ParseIP(ip) != nil && net.ParseIP(ip).To4() == nil {
 				v6 = ip
+				return
+			}
+		}
+		if r, err := fetch(c, "https://api6.ipify.org", reqOpt{v6: true}); err == nil && r.Status == 200 {
+			if ip := net.ParseIP(strings.TrimSpace(r.Body)); ip != nil && ip.To4() == nil {
+				v6 = ip.String()
 			}
 		}
 	}()

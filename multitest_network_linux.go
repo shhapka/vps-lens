@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -119,6 +120,11 @@ var filteringSites = [...]string{
 
 func checkWebsiteFiltering(ctx context.Context, _ catalogOptions, update progressUpdate) (string, error) {
 	update.phase("DNS, HTTP и HTTPS")
+	output, _ := catalogWebsiteChecks(ctx, filteringSites[:])
+	return output, ctx.Err()
+}
+
+func catalogWebsiteChecks(ctx context.Context, sites []string) (string, int) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	defer transport.CloseIdleConnections()
@@ -129,10 +135,14 @@ func checkWebsiteFiltering(ctx context.Context, _ catalogOptions, update progres
 			return http.ErrUseLastResponse
 		},
 	}
-	output := [len(filteringSites)]string{}
+	type reading struct {
+		line    string
+		replied bool
+	}
+	output := make([]reading, len(sites))
 	parallel := make(chan struct{}, 6)
 	var wg sync.WaitGroup
-	for i, site := range filteringSites {
+	for i, site := range sites {
 		wg.Go(func() {
 			select {
 			case parallel <- struct{}{}:
@@ -140,34 +150,48 @@ func checkWebsiteFiltering(ctx context.Context, _ catalogOptions, update progres
 			case <-ctx.Done():
 				return
 			}
-			output[i] = filterSite(ctx, client, site)
+			output[i].line, output[i].replied = filterSite(ctx, client, site)
 		})
 	}
 	wg.Wait()
 	const notes = "Ошибки DNS, TLS и коды HTTP показывают симптомы доступности. HTTP 403 может быть ответом защиты сайта.\n\n"
-	return notes + strings.Join(output[:], "\n"), ctx.Err()
+	lines := make([]string, 0, len(output))
+	answered := 0
+	for _, row := range output {
+		if row.line != "" {
+			lines = append(lines, row.line)
+		}
+		if row.replied {
+			answered++
+		}
+	}
+	return notes + strings.Join(lines, "\n"), answered
 }
 
-func filterSite(ctx context.Context, client *http.Client, host string) string {
+func filterSite(ctx context.Context, client *http.Client, site string) (string, bool) {
+	target, err := url.Parse("https://" + site)
+	if err != nil {
+		return site + " · некорректный адрес", false
+	}
 	dnsCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	if _, err := net.DefaultResolver.LookupHost(dnsCtx, host); err != nil {
-		return fmt.Sprintf("%s · DNS: %s", host, errorMessage(err))
+	if _, err := net.DefaultResolver.LookupHost(dnsCtx, target.Hostname()); err != nil {
+		return fmt.Sprintf("%s · DNS: %s", site, errorMessage(err)), false
 	}
-	plain := websiteStatus(ctx, client, "http://"+host)
-	secure := websiteStatus(ctx, client, "https://"+host)
-	return fmt.Sprintf("%s · DNS ✓ · HTTP %s · HTTPS %s", host, plain, secure)
+	plain, httpReply := websiteStatus(ctx, client, "http://"+site)
+	secure, httpsReply := websiteStatus(ctx, client, target.String())
+	return fmt.Sprintf("%s · DNS ✓ · HTTP %s · HTTPS %s", site, plain, secure), httpReply || httpsReply
 }
 
-func websiteStatus(ctx context.Context, client *http.Client, endpoint string) string {
+func websiteStatus(ctx context.Context, client *http.Client, endpoint string) (string, bool) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return errorMessage(err)
+		return errorMessage(err), false
 	}
 	request.Header.Set("User-Agent", "VPS-Lens/"+version)
 	response, err := client.Do(request)
 	if err != nil {
-		return errorMessage(err)
+		return errorMessage(err), false
 	}
 	defer response.Body.Close()
 	status := strconv.Itoa(response.StatusCode)
@@ -176,5 +200,8 @@ func websiteStatus(ctx context.Context, client *http.Client, endpoint string) st
 			status += " → " + location.Hostname()
 		}
 	}
-	return status
+	if response.StatusCode == http.StatusUnavailableForLegalReasons {
+		status += " · ограничение по правовым причинам"
+	}
+	return status, true
 }

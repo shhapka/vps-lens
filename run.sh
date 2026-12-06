@@ -11,16 +11,16 @@ main() {
     [ "$system" = Linux ] || fail "поддерживается Linux (обнаружено $system)"
 
     # Update the version and both checksums together when publishing a new build.
-    version=v0.4.0
+    version=v0.4.1
     machine=$(uname -m)
     case "$machine" in
         x86_64|amd64)
             asset=vps-lens-linux-amd64
-            checksum=1fd7fede7634378b57acc30100022d68736d2d75020abf7aa2fb6a6b304d7b81
+            checksum=187bbeb719380065d114653500bf5c23ec778d0421feb4f050af48b7b3881bff
             ;;
         aarch64|arm64)
             asset=vps-lens-linux-arm64
-            checksum=2b3984fd32862c15eb900d2819d78aab968611ef1c042c3c085fe756b22a1471
+            checksum=9b27b07d3cef20b63965aada0b3830926c14b542b8634f123be066cb79305f78
             ;;
         *) fail "архитектура $machine не поддерживается (доступны x86-64 и ARM64)" ;;
     esac

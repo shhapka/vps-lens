@@ -39,30 +39,47 @@ type Phase struct {
 	Error   string  `json:"error,omitempty"`
 }
 
+// MixedPhase measures read and write throughput during the same interval.
+type MixedPhase struct {
+	Read  *Phase `json:"read"`
+	Write *Phase `json:"write"`
+}
+
 // Result is the Disk section.
 type Result struct {
-	Dir        string    `json:"dir"`
-	FS         string    `json:"fs,omitempty"`
-	Mode       string    `json:"cache_bypass"` // O_DIRECT | F_NOCACHE | O_DSYNC+fadvise | none
-	Direct     bool      `json:"direct"`
-	FileBytes  int64     `json:"file_bytes"`
-	FreeBytes  uint64    `json:"free_bytes,omitempty"`
-	SeqWrite   *Phase    `json:"seq_write_1m,omitempty"`
-	SeqRead    *Phase    `json:"seq_read_1m,omitempty"`
-	RandRead1  *Phase    `json:"rand_read_4k_qd1,omitempty"`
-	RandWrite1 *Phase    `json:"rand_write_4k_qd1,omitempty"`
-	RandRead   *Phase    `json:"rand_read_4k_qd16,omitempty"`
-	RandWrite  *Phase    `json:"rand_write_4k_qd16,omitempty"`
-	WriteCurve []float64 `json:"seq_write_curve_mb_s,omitempty"` // per second
-	BurstMBps  float64   `json:"burst_mb_s,omitempty"`
-	SustMBps   float64   `json:"sustained_mb_s,omitempty"`
-	Warnings   []string  `json:"warnings,omitempty"`
-	Error      string    `json:"error,omitempty"`
+	Dir        string       `json:"dir"`
+	FS         string       `json:"fs,omitempty"`
+	Mode       string       `json:"cache_bypass"` // O_DIRECT | F_NOCACHE | O_DSYNC+fadvise | none
+	Direct     bool         `json:"direct"`
+	FileBytes  int64        `json:"file_bytes"`
+	FreeBytes  uint64       `json:"free_bytes,omitempty"`
+	SeqWrite   *Phase       `json:"seq_write_1m,omitempty"`
+	SeqRead    *Phase       `json:"seq_read_1m,omitempty"`
+	RandRead1  *Phase       `json:"rand_read_4k_qd1,omitempty"`
+	RandWrite1 *Phase       `json:"rand_write_4k_qd1,omitempty"`
+	RandRead   *Phase       `json:"rand_read_4k_qd16,omitempty"`
+	RandWrite  *Phase       `json:"rand_write_4k_qd16,omitempty"`
+	Mixed      []MixedPhase `json:"mixed,omitempty"`
+	WriteRuns  []*Phase     `json:"write_runs,omitempty"`
+	WriteCurve []float64    `json:"seq_write_curve_mb_s,omitempty"` // per second
+	BurstMBps  float64      `json:"burst_mb_s,omitempty"`
+	SustMBps   float64      `json:"sustained_mb_s,omitempty"`
+	Warnings   []string     `json:"warnings,omitempty"`
+	Error      string       `json:"error,omitempty"`
 }
+
+type Profile uint8
+
+const (
+	DefaultProfile Profile = iota
+	MixedProfile
+	SequentialWriteProfile
+)
 
 // Options controls sizes and durations.
 type Options struct {
 	Dir         string
+	Profile     Profile
 	TargetBytes int64         // desired test file size (will be clamped by free space)
 	AdaptiveRAM uint64        // full profile: size file to exceed RAM cache (0 = off)
 	WriteCap    time.Duration // max time for the sequential write / file creation
@@ -191,6 +208,23 @@ func Run(ctx context.Context, o Options) *Result {
 	}
 	res.Mode = mode
 	res.Direct = mode == "O_DIRECT" || mode == "F_NOCACHE"
+	if o.Profile == SequentialWriteProfile {
+		defer f.Close()
+		for i := 1; i <= 3 && ctx.Err() == nil; i++ {
+			p(fmt.Sprintf("seq write %d/3 · %d MiB", i, size/mib))
+			if err := f.Truncate(0); err != nil {
+				res.Error = "truncate test file: " + err.Error()
+				break
+			}
+			phase, written, _ := seqWrite(ctx, f, size, o.WriteCap, false, p)
+			if phase.Error == "" && written < size {
+				phase.Error = fmt.Sprintf("wrote %d of %d MiB", written/mib, size/mib)
+			}
+			res.WriteRuns = append(res.WriteRuns, phase)
+			res.FileBytes = max(res.FileBytes, written)
+		}
+		return res
+	}
 
 	// 1. sequential write = file creation
 	p(fmt.Sprintf("seq write 1M → %d MiB", size/mib))
@@ -202,7 +236,7 @@ func Run(ctx context.Context, o Options) *Result {
 		res.WriteCurve = curve
 		res.BurstMBps, res.SustMBps = burstSustained(curve)
 	}
-	if written < 16*mib {
+	if written < 16*mib || (o.Profile == MixedProfile && sw.Error != "") {
 		if sw.Error == "" {
 			sw.Error = "too little data written"
 		}
@@ -216,6 +250,24 @@ func Run(ctx context.Context, o Options) *Result {
 		return res
 	}
 	defer f.Close()
+
+	if o.Profile == MixedProfile {
+		for _, block := range []int{4 << 10, 64 << 10, 512 << 10, mib} {
+			if ctx.Err() != nil {
+				break
+			}
+			p(fmt.Sprintf("concurrent read/write · %d KiB", block>>10))
+			var phase MixedPhase
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				phase.Read = runPhase(ctx, f, "mixed_read", block, 8, written, o.PhaseDur, false, false)
+			})
+			phase.Write = runPhase(ctx, f, "mixed_write", block, 8, written, o.PhaseDur, true, false)
+			wg.Wait()
+			res.Mixed = append(res.Mixed, phase)
+		}
+		return res
+	}
 
 	if ctx.Err() == nil {
 		p("seq read 1M")
@@ -326,7 +378,11 @@ func runPhase(ctx context.Context, f *os.File, name string, bs, workers int, fil
 		go func(w int) {
 			defer wg.Done()
 			buf := alignedBuf(bs, uint64(w)+7)
-			r := rand.New(rand.NewPCG(uint64(w)+99, 12345))
+			seed := uint64(12345)
+			if write {
+				seed++
+			}
+			r := rand.New(rand.NewPCG(uint64(w)+99, seed))
 			lats := make([]float64, 0, 4096)
 			next := int64(w)
 			for !stop.Load() {
@@ -368,7 +424,9 @@ func runPhase(ctx context.Context, f *os.File, name string, bs, workers int, fil
 	wg.Wait()
 	el := time.Since(t0)
 	if write {
-		f.Sync()
+		if err := f.Sync(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("fsync: %w", err)
+		}
 	}
 	var lats []float64
 	for _, l := range all {

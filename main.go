@@ -19,7 +19,7 @@ import (
 	"github.com/shhapka/vps-lens/internal/tested/sysinfo"
 )
 
-const version = "0.4.0"
+const version = "0.4.1"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -40,7 +40,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	dpi := flags.Bool("dpi", false, "выполнить проверку фильтрации при IP-проверке")
 	noDPI := flags.Bool("no-dpi", false, "отключить автоматическую проверку фильтрации для российского IP")
 	catalogSelection := flags.String("tests", "", "запустить проверки из каталога MultiTest · номера, ID, диапазоны либо all")
-	yabsGeekbench := flags.Bool("yabs-geekbench", false, "добавить Geekbench к YABS и отправить баллы в Geekbench Browser")
+	yabsGeekbench := flags.Bool("yabs-geekbench", false, "запустить установленный Geekbench 6 и отправить баллы в Geekbench Browser")
 	sshPort := flags.Int("ssh-port", 0, "порт SSH для проверки из России · 0 определяет порт автоматически")
 	jsonOutput := flags.Bool("json", false, "вывести отчёт в JSON")
 	showVersion := flags.Bool("version", false, "показать версию")

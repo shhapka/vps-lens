@@ -45,7 +45,14 @@ var (
 	client4        = newClient("tcp4", true)
 	client4NoRedir = newClient("tcp4", false)
 	client6        = newClient("tcp6", true)
+	client6NoRedir = newClient("tcp6", false)
 )
+
+type ipv6RequestKey struct{}
+
+func withIPv6(ctx context.Context, enabled bool) context.Context {
+	return context.WithValue(ctx, ipv6RequestKey{}, enabled)
+}
 
 type reqOpt struct {
 	method  string
@@ -85,8 +92,12 @@ func fetch(ctx context.Context, url string, o reqOpt) (*resp, error) {
 	if o.noRedir {
 		c = client4NoRedir
 	}
-	if o.v6 {
+	ipv6, _ := ctx.Value(ipv6RequestKey{}).(bool)
+	if o.v6 || ipv6 {
 		c = client6
+		if o.noRedir {
+			c = client6NoRedir
+		}
 	}
 	t := time.Now()
 	r, err := c.Do(req)

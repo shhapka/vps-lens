@@ -12,6 +12,7 @@ import (
 type SuiteOptions struct {
 	Full     bool
 	Targets  []Target // nil = built-in Mirrors
+	Speed    *SpeedOptions
 	Progress func(string)
 }
 
@@ -43,6 +44,9 @@ func Suite(ctx context.Context, o SuiteOptions) *Result {
 	so := SpeedOptions{Streams: 6, Duration: 4 * time.Second, Warmup: time.Second, MaxBytes: 1 << 30, Probe: true}
 	if o.Full {
 		so = SpeedOptions{Streams: 8, Duration: 7 * time.Second, Warmup: 1500 * time.Millisecond, MaxBytes: 3 << 30, Probe: true}
+	}
+	if o.Speed != nil {
+		so = *o.Speed
 	}
 	runOne := func(t Target, up bool) Speed {
 		dir := "↓"
