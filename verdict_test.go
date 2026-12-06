@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -20,6 +21,12 @@ func TestVerdictMeasurementThresholds(t *testing.T) {
 		{1.01, diskReadScale, gradeB},
 		{3.01, diskReadScale, gradeC},
 		{10.01, diskReadScale, gradeD},
+		{200, locationScale, gradeA},
+		{199.9, locationScale, gradeB},
+		{100, locationScale, gradeB},
+		{99.9, locationScale, gradeC},
+		{30, locationScale, gradeC},
+		{29.9, locationScale, gradeD},
 	}
 	for _, test := range cases {
 		result := metricGrade("Замер", test.value, test.scale)
@@ -74,6 +81,49 @@ func TestIPVerdictForOneFamily(t *testing.T) {
 	})
 	if result.Grade != gradeB || result.Checks[0].Grade != gradeB || result.Checks[1].Grade != gradeA {
 		t.Fatalf("unexpected one-family IP result: %+v", result)
+	}
+}
+
+func TestNetworkVerdictUsesEachLocationDownload(t *testing.T) {
+	transfer := func(rate float64) *sample {
+		const bytes = 8 << 20
+		return &sample{Bytes: bytes, DurationMS: float64(bytes*8) / (rate * 1000)}
+	}
+	headers := 53.6
+	network := networkResult{
+		downloadResult: downloadResult{Download: transfer(521.1), ResponseMS: &headers},
+		Details: &networkDetails{
+			Upload: uploadResult{Transfer: transfer(825.4)},
+			Locations: []networkLocation{
+				{Name: "Фалькенштайн, DE", downloadResult: downloadResult{Download: transfer(190.7)}},
+				{Name: "Ашберн, US", downloadResult: downloadResult{Download: transfer(53)}},
+				{Name: "Сингапур, SG", downloadResult: downloadResult{Download: transfer(32.7)}},
+			},
+		},
+	}
+	result := gradeNetwork(network)
+	wantLimiting := []string{"Ашберн, US", "Сингапур, SG"}
+	if result.Grade != gradeC || !slices.Equal(result.Limiting, wantLimiting) || len(result.Checks) != 7 {
+		t.Fatalf("expected the measured regional downloads to determine grade C: %+v", result)
+	}
+	for i, want := range []struct {
+		speed string
+		grade grade
+	}{{"190.7 Мбит/с", gradeB}, {"53.0 Мбит/с", gradeC}, {"32.7 Мбит/с", gradeC}} {
+		check := result.Checks[i+4]
+		if check.Value != want.speed || check.Grade != want.grade {
+			t.Errorf("unexpected result for %s: %+v", check.Name, check)
+		}
+	}
+	text := (textDisplay{width: 100}).renderVerdict(&runVerdict{Sections: []sectionVerdict{result}})
+	if !strings.Contains(text, "Определили оценку · Ашберн, US · Сингапур, SG") {
+		t.Fatalf("verdict hides the measurements that determined the network grade: %s", text)
+	}
+
+	network.Details.Locations[1].downloadResult = downloadResult{Error: "истекло время ожидания"}
+	result = gradeNetwork(network)
+	if result.Grade != gradeC || !slices.Equal(result.Limiting, []string{"Сингапур, SG"}) || result.Checks[3].Grade != gradeB || result.Checks[5].Grade != "" {
+		t.Fatalf("expected the failed attempt to affect coverage and not have a speed grade: %+v", result)
 	}
 }
 

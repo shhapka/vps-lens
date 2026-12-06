@@ -25,9 +25,10 @@ type runVerdict struct {
 }
 
 type sectionVerdict struct {
-	Name   string           `json:"name"`
-	Grade  grade            `json:"grade,omitempty"`
-	Checks []verdictMeasure `json:"checks"`
+	Name     string           `json:"name"`
+	Grade    grade            `json:"grade,omitempty"`
+	Checks   []verdictMeasure `json:"checks"`
+	Limiting []string         `json:"limiting_checks,omitempty"`
 }
 
 type verdictMeasure struct {
@@ -52,13 +53,14 @@ var (
 	diskReadScale  = gradeScale{"мс", 2, [3]float64{1, 3, 10}, true}
 	diskWriteScale = gradeScale{"мс", 2, [3]float64{2, 5, 15}, true}
 	downloadScale  = gradeScale{"Мбит/с", 1, [3]float64{500, 200, 60}, false}
+	locationScale  = gradeScale{"Мбит/с", 1, [3]float64{200, 100, 30}, false}
 	uploadScale    = gradeScale{"Мбит/с", 1, [3]float64{250, 100, 30}, false}
 	responseScale  = gradeScale{"мс", 1, [3]float64{150, 300, 600}, true}
 )
 
 func buildVerdict(result report) *runVerdict {
 	verdict := &runVerdict{
-		Scale: "v1",
+		Scale: "v2",
 		Sections: []sectionVerdict{
 			gradeCPU(result.CPU),
 			gradeDisk(result.Disk),
@@ -92,6 +94,13 @@ func gradeSection(name string, checks ...verdictMeasure) sectionVerdict {
 		worst = max(worst, check.Grade)
 	}
 	result.Grade = worst
+	if worst > gradeA {
+		for _, check := range checks {
+			if check.Grade == worst {
+				result.Limiting = append(result.Limiting, check.Name)
+			}
+		}
+	}
 	return result
 }
 
@@ -126,20 +135,30 @@ func gradeNetwork(network networkResult) sectionVerdict {
 	if network.ResponseMS != nil && network.Download != nil {
 		headers = metricGrade(headers.Name, *network.ResponseMS, responseScale)
 	}
-	upload, locations := noMeasurement("Отдача в Cloudflare"), noMeasurement("Загрузка по локациям")
+	upload, coverage := noMeasurement("Отдача в Cloudflare"), noMeasurement("Доступность локаций")
+	var regionalSpeeds []verdictMeasure
 	if network.Details != nil {
 		upload = rateGrade(upload.Name, network.Details.Upload.Transfer, uploadScale, sample.megabitsPerSecond)
 		if total := len(network.Details.Locations); total > 0 {
 			succeeded := 0
 			for _, location := range network.Details.Locations {
-				if location.Download != nil && location.Error == "" {
+				check := noMeasurement(location.Name)
+				if location.Error == "" {
+					check = rateGrade(location.Name, location.Download, locationScale, sample.megabitsPerSecond)
+				} else {
+					check.Reason = location.Error
+				}
+				if check.Grade != "" {
 					succeeded++
 				}
+				// Failed transfers affect coverage, without inventing a speed for them.
+				check.optional = true
+				regionalSpeeds = append(regionalSpeeds, check)
 			}
-			locations = coverageGrade(locations.Name, succeeded, total)
+			coverage = coverageGrade(coverage.Name, succeeded, total)
 		}
 	}
-	return gradeSection("Сеть", download, upload, headers, locations)
+	return gradeSection("Сеть", append([]verdictMeasure{download, upload, headers, coverage}, regionalSpeeds...)...)
 }
 
 func gradeIP(ip ipResult) sectionVerdict {

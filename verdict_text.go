@@ -26,6 +26,9 @@ func (display textDisplay) renderVerdict(verdict *runVerdict) string {
 	add("Ориентиры VPS Lens · итог по самой низкой оценке", "")
 	for _, section := range verdict.Sections {
 		lines = append(lines, nil, reportLine{{text: section.Name + "  ", tone: ansiTitle}, gradeSpan(section.Grade)})
+		if len(section.Limiting) > 0 {
+			add("Определили оценку · "+strings.Join(section.Limiting, " · "), "")
+		}
 		for _, check := range section.Checks {
 			text := check.Name + " · " + check.Value
 			if check.Reason != "" {
