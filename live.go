@@ -31,10 +31,14 @@ type liveReport struct {
 }
 
 func startLiveReport(result report, display textDisplay, out io.Writer) *liveReport {
-	live := &liveReport{out: out, display: display, total: result.plan.count()}
-	live.write("\n" + display.paint(result.title(), ansiAccent) + "\n")
-	live.write("Замер " + result.StartedAt.Format("2006-01-02 15:04:05 MST") + "\n\n")
-	if display.color {
+	return beginLiveReport(result.title(), result.StartedAt, result.plan.count(), display, out)
+}
+
+func beginLiveReport(title string, startedAt time.Time, total int, display textDisplay, out io.Writer) *liveReport {
+	live := &liveReport{out: out, display: display, total: total}
+	live.write("\n" + display.paint(title, ansiAccent) + "\n")
+	live.write("Замер " + startedAt.Format("2006-01-02 15:04:05 MST") + "\n\n")
+	if display.terminal && display.color {
 		live.stop, live.done = make(chan struct{}), make(chan struct{})
 		go live.refresh()
 	}
@@ -79,6 +83,9 @@ func (live *liveReport) setPhase(phase string) {
 }
 
 func (live *liveReport) drawProgress() {
+	if !live.display.terminal {
+		return
+	}
 	elapsed := time.Since(live.started).Truncate(time.Second)
 	text := fmt.Sprintf("%d/%d  %s  %s", live.step, live.total, elapsed, live.name)
 	if live.phase != "" {
@@ -118,13 +125,16 @@ func (live *liveReport) showCard(card reportCard) {
 }
 
 func (live *liveReport) finish(result report) error {
+	status, tone := result.status()
+	return live.finishText(live.display.paint(status, tone) + "\n" + live.display.renderVerdict(result.Verdict))
+}
+
+func (live *liveReport) finishText(footer string) error {
 	if live.stop != nil {
 		close(live.stop)
 		<-live.done
 	}
-	status, tone := result.status()
-	live.write(live.display.paint(status, tone) + "\n")
-	live.write(live.display.renderVerdict(result.Verdict))
+	live.write(footer)
 	return live.err
 }
 

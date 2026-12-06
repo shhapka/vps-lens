@@ -40,6 +40,7 @@ type reportCard struct {
 	trend      []float64
 	problem    string
 	benchmarks []testedreport.Table
+	body       string
 }
 
 type reportField struct{ label, value string }
@@ -315,6 +316,12 @@ func (card reportCard) lines(width int) []reportLine {
 	for _, table := range card.benchmarks {
 		lines = append(lines, nil)
 		lines = append(lines, benchmarkTableLines(table, width)...)
+	}
+	if card.body != "" {
+		lines = append(lines, nil)
+		for _, row := range strings.Split(card.body, "\n") {
+			add(row, "")
+		}
 	}
 	if card.problem != "" {
 		lines = append(lines, reportLine{})

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -18,7 +19,7 @@ import (
 	"github.com/shhapka/vps-lens/internal/tested/sysinfo"
 )
 
-const version = "0.3.2"
+const version = "0.4.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -38,6 +39,9 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	duration := flags.Duration("duration", 2*time.Hour, "продолжительность мониторинга в режиме --long")
 	dpi := flags.Bool("dpi", false, "выполнить проверку фильтрации при IP-проверке")
 	noDPI := flags.Bool("no-dpi", false, "отключить автоматическую проверку фильтрации для российского IP")
+	catalogSelection := flags.String("tests", "", "запустить проверки из каталога MultiTest · номера, ID, диапазоны либо all")
+	yabsGeekbench := flags.Bool("yabs-geekbench", false, "добавить Geekbench к YABS и отправить баллы в Geekbench Browser")
+	sshPort := flags.Int("ssh-port", 0, "порт SSH для проверки из России · 0 определяет порт автоматически")
 	jsonOutput := flags.Bool("json", false, "вывести отчёт в JSON")
 	showVersion := flags.Bool("version", false, "показать версию")
 	flags.Usage = func() {
@@ -63,8 +67,24 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "Укажи положительную длительность и один режим проверки DPI.")
 		return 2
 	}
+	if *sshPort < 0 || *sshPort > 65535 {
+		fmt.Fprintln(errOut, "--ssh-port — укажи порт от 1 до 65535 или 0 для автоопределения.")
+		return 2
+	}
 	plan := testPlan{full: *full || *monitor, monitor: *monitor}
 	display := reportDisplay(out)
+	if *catalogSelection != "" {
+		if *full || *monitor || *networkURL != "" || *ipURL != "" || *dpi || *noDPI {
+			fmt.Fprintln(errOut, "--tests выбирает отдельный прогон каталога MultiTest.")
+			return 2
+		}
+		var err error
+		plan.catalog, err = selectCatalogTests(*catalogSelection)
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 2
+		}
+	}
 	if len(args) == 0 && display.terminal {
 		var proceed bool
 		var err error
@@ -76,6 +96,20 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		if !proceed {
 			return 0
 		}
+	}
+	if len(plan.catalog) != 0 {
+		options := catalogOptions{diskDir: *diskDir, sshPort: *sshPort, yabsGeekbench: *yabsGeekbench}
+		if err := runCatalog(ctx, plan.catalog, options, display, *jsonOutput, out); err != nil {
+			if !errors.Is(err, errCatalogIncomplete) {
+				fmt.Fprintln(errOut, err)
+			}
+			return 1
+		}
+		return 0
+	}
+	if *yabsGeekbench || *sshPort != 0 {
+		fmt.Fprintln(errOut, "--yabs-geekbench и --ssh-port применяются вместе с --tests.")
+		return 2
 	}
 
 	var networkTarget *url.URL
