@@ -4,6 +4,20 @@ VPS Lens проверяет один Linux VPS и печатает отчёт о
 
 ## Запуск
 
+~~~sh
+curl -fsSL https://raw.githubusercontent.com/shhapka/vps-lens/main/run.sh | sh
+~~~
+
+Загрузчик определяет архитектуру Linux, скачивает сборку v0.1.0 и сверяет её SHA-256 перед запуском. Временный файл удаляется после работы. Для запуска нужны curl, sha256sum и mktemp. Каталог для загрузки можно выбрать через TMPDIR.
+
+Чтобы сохранить JSON-отчёт, передай флаг самой утилите.
+
+~~~sh
+curl -fsSL https://raw.githubusercontent.com/shhapka/vps-lens/main/run.sh | sh -s -- --json > report.json
+~~~
+
+### Запуск скачанной сборки
+
 Готовые файлы есть на [странице релиза](https://github.com/shhapka/vps-lens/releases/latest). Для Linux x86-64 подходит файл vps-lens-linux-amd64, для ARM64 — vps-lens-linux-arm64.
 
 После загрузки выдай файлу право на запуск. Для x86-64 команда выглядит так.
