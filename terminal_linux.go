@@ -19,6 +19,7 @@ func reportDisplay(out io.Writer) textDisplay {
 	if errno != 0 {
 		return display
 	}
+	display.terminal = true
 	if size.columns > 0 {
 		// Leave the last cell empty so the terminal does not wrap the right border.
 		display.width = max(1, min(int(size.columns)-1, 110))

@@ -23,6 +23,7 @@ const (
 
 type textDisplay struct {
 	width     int
+	terminal  bool
 	panels    bool
 	color     bool
 	trueColor bool
@@ -118,6 +119,7 @@ func (r report) cards(graphical bool) [4]reportCard {
 		disk.caption = fmt.Sprintf("Запись с синхронизацией · %d МиБ", r.Disk.Write.Bytes/(1<<20))
 	}
 	disk.rows = append(disk.rows, reportField{"Каталог", r.Disk.Directory})
+	appendDiskDetails(&disk, r.Disk)
 
 	network := reportCard{title: "Сеть", problem: r.Network.Error}
 	if r.Network.Download != nil {
@@ -141,6 +143,9 @@ func (r report) cards(graphical bool) [4]reportCard {
 		}
 	}
 	network.rows = append(network.rows, reportField{"Точка", r.Network.Target})
+	if r.Network.Details != nil {
+		appendNetworkDetails(&network, r.Network.Details, graphical)
+	}
 
 	ip := reportCard{title: "Публичный IP", problem: r.IP.Error}
 	if r.IP.IPv4 != nil && r.IP.IPv6 != nil {
@@ -153,29 +158,52 @@ func (r report) cards(graphical bool) [4]reportCard {
 				value = "Адрес не получен"
 			}
 			ip.rows = append(ip.rows, reportField{result.label, value})
+			appendIPDetails(&ip, result.label, result.probe)
 		}
 		ip.rows = append(ip.rows, reportField{"Сервис", "ipify"})
 	} else {
 		ip.metric, ip.caption = r.IP.Address, r.IP.Family
 		ip.rows = append(ip.rows, reportField{"Сервис", r.IP.Target})
+		appendIPDetails(&ip, r.IP.Family, &r.IP.ipProbe)
 	}
 	return [4]reportCard{cpu, disk, network, ip}
 }
 
-func (r report) text(display textDisplay) string {
-	var out strings.Builder
+func (r report) title() string {
 	name := "VPS Lens " + r.Version
+	if r.Profile == "full" && r.plan.only == testAll {
+		name += " · Полный прогон"
+	}
+	return name
+}
+
+func (r report) status() (string, string) {
 	completed := r.completedChecks()
+	total := r.plan.count()
 	status := fmt.Sprintf("Выполнено %d из 4 проверок.", completed)
-	when := "Замер " + r.StartedAt.Format("2006-01-02 15:04:05 MST")
+	if total == 1 {
+		status = "Проверка выполнена."
+		if completed == 0 {
+			status = "Проверка завершилась с ошибкой."
+		}
+	}
 	statusTone := ansiSuccess
-	if completed < 4 {
+	if completed < total {
 		statusTone = ansiPartial
 	}
+	return status, statusTone
+}
 
-	if display.panels && cellWidth(name)+cellWidth(status)+9 <= display.width {
-		marker := display.paint(strings.Repeat("■", completed), ansiSuccess) + display.paint(strings.Repeat("□", 4-completed), ansiPartial)
-		gap := strings.Repeat(" ", display.width-cellWidth(name)-cellWidth(status)-6)
+func (r report) text(display textDisplay) string {
+	var out strings.Builder
+	name := r.title()
+	status, statusTone := r.status()
+	completed, total := r.completedChecks(), r.plan.count()
+	when := "Замер " + r.StartedAt.Format("2006-01-02 15:04:05 MST")
+
+	if display.panels && cellWidth(name)+cellWidth(status)+total+5 <= display.width {
+		marker := display.paint(strings.Repeat("■", completed), ansiSuccess) + display.paint(strings.Repeat("□", total-completed), ansiPartial)
+		gap := strings.Repeat(" ", display.width-cellWidth(name)-cellWidth(status)-total-2)
 		fmt.Fprintf(&out, "%s%s%s  %s\n", display.paint(name, ansiAccent), gap, marker, display.paint(status, statusTone))
 		fmt.Fprintln(&out, when)
 	} else {
@@ -187,10 +215,14 @@ func (r report) text(display textDisplay) string {
 	}
 
 	columns, cardWidth := 1, display.width
-	if display.panels && display.width >= 90 {
+	if display.panels && display.width >= 90 && r.Profile != "full" && total == 4 {
 		columns, cardWidth = 2, (display.width-2)/2
 	}
-	cards := r.cards(display.panels)
+	allCards := r.cards(display.panels)
+	cards := allCards[:]
+	if total == 1 {
+		cards = cards[r.plan.only-1 : r.plan.only]
+	}
 	for offset := 0; offset < len(cards); offset += columns {
 		fmt.Fprintln(&out)
 		left := cards[offset]

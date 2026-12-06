@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
@@ -13,7 +14,7 @@ import (
 	"time"
 )
 
-const version = "0.1.2"
+const version = "0.2.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -28,6 +29,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	diskDir := flags.String("disk-dir", ".", "каталог для временного файла теста диска")
 	networkURL := flags.String("network-url", defaultNetworkURL, "HTTP(S)-адрес для загрузки 8 МиБ")
 	ipURL := flags.String("ip-url", "", "HTTP(S)-адрес для одной проверки IP. По умолчанию проверяются IPv4 и IPv6")
+	full := flags.Bool("full", false, "полная проверка с расширенными тестами диска, сети и IP")
 	jsonOutput := flags.Bool("json", false, "вывести отчёт в JSON")
 	showVersion := flags.Bool("version", false, "показать версию")
 	flags.Usage = func() {
@@ -49,6 +51,20 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(out, "VPS Lens", version)
 		return 0
 	}
+	plan := testPlan{full: *full}
+	display := reportDisplay(out)
+	if len(args) == 0 && display.terminal {
+		var proceed bool
+		var err error
+		plan, proceed, err = chooseTest(ctx, out)
+		if err != nil {
+			fmt.Fprintln(errOut, "Выбор теста —", errorMessage(err))
+			return 1
+		}
+		if !proceed {
+			return 0
+		}
+	}
 
 	networkTarget, err := endpoint(*networkURL)
 	if err != nil {
@@ -68,23 +84,61 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		SchemaVersion: 1,
 		Version:       version,
 		StartedAt:     time.Now().UTC(),
-		CPU:           checkCPU(ctx),
-		Disk:          checkDisk(ctx, *diskDir),
-		Network:       checkNetwork(ctx, networkTarget),
-		IP:            checkIP(ctx, ipTarget),
+		plan:          plan,
+	}
+	if plan.full {
+		result.Profile = "full"
+	}
+	var live *liveReport
+	if display.terminal && !*jsonOutput {
+		live = startLiveReport(result, display, out)
+	}
+	if plan.includes(testCPU) {
+		result.CPU = checkCPU(ctx, live.start("Процессор"))
+		live.show(result, testCPU)
+	}
+	if plan.includes(testDisk) {
+		result.Disk = checkDisk(ctx, *diskDir, plan.full, live.start("Диск"))
+		live.show(result, testDisk)
+	}
+	if plan.includes(testNetwork) {
+		update := live.start("Сеть")
+		if plan.full {
+			result.Network = checkFullNetwork(ctx, networkTarget, regionalMirrors, &uploadEndpoint, update)
+		} else {
+			update.phase("Загрузка · " + networkTarget.Hostname())
+			result.Network = checkNetwork(ctx, networkTarget)
+		}
+		live.show(result, testNetwork)
+	}
+	if plan.includes(testIP) {
+		update := live.start("Публичный IP")
+		phase := "IPv4 и IPv6"
+		if ipTarget != nil {
+			phase = ipTarget.Hostname()
+		}
+		update.phase(phase)
+		result.IP = checkIP(ctx, ipTarget)
+		if plan.full && result.IP.Error == "" {
+			update.phase("PTR, префиксы и ASN")
+			enrichIP(ctx, &result.IP, net.DefaultResolver)
+		}
+		live.show(result, testIP)
 	}
 	if *jsonOutput {
 		encoder := json.NewEncoder(out)
 		encoder.SetIndent("", "  ")
 		err = encoder.Encode(result)
+	} else if live != nil {
+		err = live.finish(result)
 	} else {
-		_, err = io.WriteString(out, result.text(reportDisplay(out)))
+		_, err = io.WriteString(out, result.text(display))
 	}
 	if err != nil {
 		fmt.Fprintln(errOut, "Не удалось вывести отчёт —", err)
 		return 1
 	}
-	if result.completedChecks() != 4 {
+	if result.completedChecks() != plan.count() {
 		return 1
 	}
 	return 0

@@ -26,17 +26,22 @@ func (s sample) megabitsPerSecond() float64 {
 type report struct {
 	SchemaVersion int           `json:"schema_version"`
 	Version       string        `json:"version"`
+	Profile       string        `json:"profile,omitempty"`
 	StartedAt     time.Time     `json:"started_at"`
-	CPU           cpuResult     `json:"cpu"`
-	Disk          diskResult    `json:"disk"`
-	Network       networkResult `json:"network"`
-	IP            ipResult      `json:"ip"`
+	CPU           cpuResult     `json:"cpu,omitzero"`
+	Disk          diskResult    `json:"disk,omitzero"`
+	Network       networkResult `json:"network,omitzero"`
+	IP            ipResult      `json:"ip,omitzero"`
+	plan          testPlan
 }
 
 func (r report) completedChecks() int {
 	completed := 0
-	for _, err := range []string{r.CPU.Error, r.Disk.Error, r.Network.Error, r.IP.Error} {
-		if err == "" {
+	for _, test := range []struct {
+		choice testChoice
+		error  string
+	}{{testCPU, r.CPU.Error}, {testDisk, r.Disk.Error}, {testNetwork, r.Network.Error}, {testIP, r.IP.Error}} {
+		if r.plan.includes(test.choice) && test.error == "" {
 			completed++
 		}
 	}

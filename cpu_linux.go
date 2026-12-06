@@ -32,16 +32,18 @@ type cpuSample struct {
 	windows [cpuWindows]int64
 }
 
-func checkCPU(ctx context.Context) cpuResult {
+func checkCPU(ctx context.Context, update progressUpdate) cpuResult {
 	result := cpuResult{
 		Model:        cpuModel(),
 		Architecture: runtime.GOARCH,
 		VCPUs:        runtime.NumCPU(),
 	}
 	before, hasBefore := cpuTicks()
+	update.phase("SHA-256 · 1 поток")
 	result.SHA256 = append(result.SHA256, benchmarkCPU(ctx, 1))
 	workers := min(result.VCPUs, runtime.GOMAXPROCS(0))
 	if workers > 1 && ctx.Err() == nil {
+		update.phase("SHA-256 · несколько потоков")
 		result.SHA256 = append(result.SHA256, benchmarkCPU(ctx, workers))
 	}
 	if err := ctx.Err(); err != nil {

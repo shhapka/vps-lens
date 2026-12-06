@@ -24,18 +24,24 @@ var (
 	ipv6Endpoint = url.URL{Scheme: "https", Host: "api6.ipify.org", Path: "/"}
 )
 
-type networkResult struct {
+type downloadResult struct {
 	Target     string   `json:"target"`
 	ResponseMS *float64 `json:"time_to_headers_ms,omitempty"`
 	Download   *sample  `json:"download,omitempty"`
 	Error      string   `json:"error,omitempty"`
 }
 
+type networkResult struct {
+	downloadResult
+	Details *networkDetails `json:"full,omitempty"`
+}
+
 type ipProbe struct {
-	Target  string `json:"target"`
-	Address string `json:"address,omitempty"`
-	Family  string `json:"family,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Target  string     `json:"target"`
+	Address string     `json:"address,omitempty"`
+	Family  string     `json:"family,omitempty"`
+	Error   string     `json:"error,omitempty"`
+	Details *ipDetails `json:"details,omitempty"`
 }
 
 type ipResult struct {
@@ -45,9 +51,21 @@ type ipResult struct {
 }
 
 func checkNetwork(ctx context.Context, target *url.URL) networkResult {
-	result := networkResult{Target: targetLabel(target)}
+	return networkResult{downloadResult: measureDownload(ctx, target, false)}
+}
+
+func measureDownload(ctx context.Context, target *url.URL, ranged bool) downloadResult {
+	result := downloadResult{Target: targetLabel(target)}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		result.Error = errorMessage(err)
+		return result
+	}
+	if ranged {
+		request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", networkTestBytes-1))
+	}
 	started := time.Now()
-	response, err := get(ctx, target, networkTimeout)
+	response, err := performRequest(request, networkTimeout)
 	if err != nil {
 		result.Error = errorMessage(err)
 		return result
@@ -55,7 +73,7 @@ func checkNetwork(ctx context.Context, target *url.URL) networkResult {
 	defer response.Body.Close()
 	responseTime := milliseconds(time.Since(started))
 	result.ResponseMS = &responseTime
-	if err := checkResponse(response); err != nil {
+	if err := checkResponse(response, ranged); err != nil {
 		result.Error = errorMessage(err)
 		return result
 	}
@@ -118,7 +136,7 @@ func fetchIP(ctx context.Context, target *url.URL) (netip.Addr, error) {
 		return netip.Addr{}, err
 	}
 	defer response.Body.Close()
-	if err := checkResponse(response); err != nil {
+	if err := checkResponse(response, false); err != nil {
 		return netip.Addr{}, err
 	}
 	const limit = 128
@@ -142,6 +160,10 @@ func get(ctx context.Context, target *url.URL, timeout time.Duration) (*http.Res
 	if err != nil {
 		return nil, err
 	}
+	return performRequest(request, timeout)
+}
+
+func performRequest(request *http.Request, timeout time.Duration) (*http.Response, error) {
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("User-Agent", "VPS-Lens/"+version)
 	client := http.Client{
@@ -153,8 +175,8 @@ func get(ctx context.Context, target *url.URL, timeout time.Duration) (*http.Res
 	return client.Do(request)
 }
 
-func checkResponse(response *http.Response) error {
-	if response.StatusCode != http.StatusOK {
+func checkResponse(response *http.Response, ranged bool) error {
+	if response.StatusCode != http.StatusOK && !(ranged && response.StatusCode == http.StatusPartialContent) {
 		return fmt.Errorf("сервер ответил HTTP %d", response.StatusCode)
 	}
 	if encoding := response.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
