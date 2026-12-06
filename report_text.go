@@ -251,6 +251,7 @@ func (r report) text(display textDisplay) string {
 			out.WriteByte('\n')
 		}
 	}
+	out.WriteString(display.renderVerdict(r.Verdict))
 	return out.String()
 }
 

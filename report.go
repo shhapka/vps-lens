@@ -32,6 +32,7 @@ type report struct {
 	Disk          diskResult    `json:"disk,omitzero"`
 	Network       networkResult `json:"network,omitzero"`
 	IP            ipResult      `json:"ip,omitzero"`
+	Verdict       *runVerdict   `json:"verdict,omitempty"`
 	plan          testPlan
 }
 

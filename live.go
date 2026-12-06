@@ -121,6 +121,7 @@ func (live *liveReport) finish(result report) error {
 	}
 	status, tone := result.status()
 	live.write(live.display.paint(status, tone) + "\n")
+	live.write(live.display.renderVerdict(result.Verdict))
 	return live.err
 }
 

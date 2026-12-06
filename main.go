@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const version = "0.2.0"
+const version = "0.2.1"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -56,7 +56,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if len(args) == 0 && display.terminal {
 		var proceed bool
 		var err error
-		plan, proceed, err = chooseTest(ctx, out)
+		plan, proceed, err = chooseTest(ctx, out, display)
 		if err != nil {
 			fmt.Fprintln(errOut, "Выбор теста —", errorMessage(err))
 			return 1
@@ -124,6 +124,9 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 			enrichIP(ctx, &result.IP, net.DefaultResolver)
 		}
 		live.show(result, testIP)
+	}
+	if result.Profile == "full" && plan.only == testAll {
+		result.Verdict = buildVerdict(result)
 	}
 	if *jsonOutput {
 		encoder := json.NewEncoder(out)
