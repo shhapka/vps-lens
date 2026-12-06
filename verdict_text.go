@@ -21,9 +21,23 @@ func (display textDisplay) renderVerdict(verdict *runVerdict) string {
 		add("Общая оценка · недостаточно данных", ansiPartial)
 	} else {
 		lines = append(lines, reportLine{{text: "Общая оценка  ", tone: ansiTitle}, gradeSpan(verdict.Overall)})
-		add("Определяющие разделы · "+strings.Join(verdict.Limiting, ", "), "")
+		formula := strings.NewReplacer(
+			"mean(", "среднее(",
+			"capped at ", "предел ",
+			"(worst+2)", "(две ступени над минимальной)",
+			"A+ needs all A+", "A+ при всех A+",
+		).Replace(verdict.Formula)
+		add("Расчёт tested-cli · "+formula, "")
+		var lower []string
+		for _, section := range verdict.Sections {
+			if section.Grade > gradeA {
+				lower = append(lower, section.Name+" "+string(section.Grade))
+			}
+		}
+		if len(lower) > 0 {
+			add("Снизили среднее · "+strings.Join(lower, " · "), "")
+		}
 	}
-	add("Ориентиры VPS Lens · итог по самой низкой оценке", "")
 	for _, section := range verdict.Sections {
 		lines = append(lines, nil, reportLine{{text: section.Name + "  ", tone: ansiTitle}, gradeSpan(section.Grade)})
 		if len(section.Limiting) > 0 {

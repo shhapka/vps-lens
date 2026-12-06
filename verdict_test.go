@@ -36,7 +36,7 @@ func TestVerdictMeasurementThresholds(t *testing.T) {
 	}
 }
 
-func TestVerdictUsesWeakestSectionAndRequiresMeasurements(t *testing.T) {
+func TestVerdictUsesTestedMeanAndRequiresMeasurements(t *testing.T) {
 	const mib = 1 << 20
 	read := &sample{Bytes: 500 * mib, DurationMS: 1000}
 	latency := 80.0
@@ -61,15 +61,30 @@ func TestVerdictUsesWeakestSectionAndRequiresMeasurements(t *testing.T) {
 		},
 	}
 	verdict := buildVerdict(result)
-	if verdict.Overall != gradeC || len(verdict.Limiting) != 1 || verdict.Limiting[0] != "Диск" || verdict.Sections[0].Grade != gradeA || verdict.Sections[1].Grade != gradeC {
+	if verdict.Overall != gradeA || !strings.Contains(verdict.Formula, "4.50 → A") || len(verdict.Limiting) != 1 || verdict.Limiting[0] != "Диск" || verdict.Sections[0].Grade != gradeA || verdict.Sections[1].Grade != gradeC {
 		t.Fatalf("unexpected verdict: %+v", verdict)
 	}
 	if !strings.Contains(verdict.Sections[1].Checks[3].Reason, "≤ 5 мс") {
 		t.Fatalf("missing explanation of write latency: %+v", verdict.Sections[1].Checks[3])
 	}
+	result.Disk.RandomWrite.P95MS = 0.8
+	result.Network.Details.Locations = []networkLocation{
+		{Name: "Сингапур, SG · sin-hetzner", downloadResult: downloadResult{Download: &sample{Bytes: 2 * mib, DurationMS: 1000}}},
+		{Name: "Сингапур, SG · sin-simba", downloadResult: downloadResult{Download: &sample{Bytes: 3 * mib, DurationMS: 1000}}},
+	}
+	verdict = buildVerdict(result)
+	if verdict.Overall != gradeB || !strings.Contains(verdict.Formula, "4.25 → B") || verdict.Sections[2].Grade != gradeD {
+		t.Fatalf("expected A/A/D/A to produce B: %+v", verdict)
+	}
+	text := (textDisplay{width: 100}).renderVerdict(verdict)
+	for _, want := range []string{"Снизили среднее · Сеть D", "Определили оценку · Сингапур, SG · sin-hetzner · Сингапур, SG · sin-simba", "Сингапур, SG · sin-hetzner · 16.8 Мбит/с"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("verdict hides the contribution %q: %s", want, text)
+		}
+	}
 	result.Network.Details.Upload.Transfer = nil
 	verdict = buildVerdict(result)
-	if verdict.Overall != "" || verdict.Sections[2].Grade != "" || verdict.Sections[1].Grade != gradeC {
+	if verdict.Overall != "" || verdict.Formula != "" || verdict.Sections[2].Grade != "" || verdict.Sections[1].Grade != gradeA {
 		t.Fatalf("unexpected verdict with a missing upload: %+v", verdict)
 	}
 }

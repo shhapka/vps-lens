@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	testedreport "github.com/shhapka/vps-lens/internal/tested/report"
 )
 
 type grade string
@@ -20,6 +22,7 @@ var gradeOrder = [...]grade{gradeA, gradeB, gradeC, gradeD}
 type runVerdict struct {
 	Scale    string           `json:"scale"`
 	Overall  grade            `json:"overall,omitempty"`
+	Formula  string           `json:"overall_formula,omitempty"`
 	Limiting []string         `json:"limiting_sections,omitempty"`
 	Sections []sectionVerdict `json:"sections"`
 }
@@ -73,13 +76,16 @@ func buildVerdict(result report) *runVerdict {
 		verdict.Scale = "v3"
 	}
 	var worst grade
+	badges := make([]testedreport.Badge, 0, len(verdict.Sections))
 	for _, section := range verdict.Sections {
 		if section.Grade == "" {
 			return verdict
 		}
 		worst = max(worst, section.Grade)
+		badges = append(badges, testedreport.Badge{Area: section.Name, Grade: string(section.Grade)})
 	}
-	verdict.Overall = worst
+	explanation := testedreport.Explain(badges)
+	verdict.Overall, verdict.Formula = grade(explanation.Grade), explanation.Formula
 	for _, section := range verdict.Sections {
 		if section.Grade == worst {
 			verdict.Limiting = append(verdict.Limiting, section.Name)
