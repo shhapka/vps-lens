@@ -118,7 +118,18 @@ func (display textDisplay) heading(title, meta string) string {
 }
 
 func (card reportCard) render(display textDisplay, width int) []string {
-	return display.panel(reportSpan{card.title, ansiTitle}, card.badge, card.lines(display.contentWidth(width)), width)
+	body := card.lines(display.contentWidth(width))
+	var lines []string
+	if card.title != "" || card.badge.text != "" || len(body) != 0 {
+		lines = display.panel(reportSpan{card.title, ansiTitle}, card.badge, body, width)
+	}
+	for _, section := range card.sections {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, section.render(display, width)...)
+	}
+	return lines
 }
 
 func (card *reportCard) addTable(table reportTable) {

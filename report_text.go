@@ -31,17 +31,18 @@ type textDisplay struct {
 }
 
 type reportCard struct {
-	title   string
-	badge   reportSpan
-	metric  string
-	caption string
-	metrics []reportField
-	rows    []reportField
-	chart   reportChart
-	trend   []float64
-	problem string
-	tables  []reportTable
-	body    string
+	title    string
+	badge    reportSpan
+	metric   string
+	caption  string
+	metrics  []reportField
+	rows     []reportField
+	chart    reportChart
+	trend    []float64
+	problem  string
+	tables   []reportTable
+	body     string
+	sections []reportCard
 }
 
 type reportField struct{ label, value string }
@@ -230,6 +231,9 @@ func (r report) text(display textDisplay) string {
 	}
 	if r.System != nil {
 		cards = append([]reportCard{referenceSystemCard(r.System)}, cards...)
+		columns, cardWidth = 1, display.width
+	}
+	if len(r.IP.Addresses) > 0 {
 		columns, cardWidth = 1, display.width
 	}
 	if r.plan.monitor {

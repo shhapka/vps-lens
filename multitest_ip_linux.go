@@ -310,28 +310,27 @@ func checkCatalogIPQuality(ctx context.Context, options catalogOptions, update p
 
 func catalogAssignedIPs(ctx context.Context, options catalogOptions, update progressUpdate, probes ipcheck.Options) (string, error) {
 	result := checkAssignedIPs(ctx, options.ipSources, probes, update)
-	var card reportCard
-	addAddressIPTables(&card, result.Addresses)
+	cards := ipAddressCards(result.Addresses)
 	if !probes.SkipReputation {
-		for _, item := range result.Addresses {
+		for i, item := range result.Addresses {
 			if item.Benchmark == nil || ctx.Err() != nil {
 				continue
 			}
+			card := &cards[i]
 			bench := item.Benchmark
 			score := "Недостаточно данных"
 			_, votes, _ := ipcheck.Consensus(bench.Geo)
 			if len(votes) > 0 || (bench.DNSBL != nil && bench.DNSBL.Checked > bench.DNSBL.Errors) || (bench.DTIH != nil && bench.DTIH.TotalEntries > 0) {
 				score = fmt.Sprintf("%d / 100", bench.Score)
 			}
-			table := reportTable{title: item.Address + " · Оценка репутации"}
+			table := reportTable{title: "Оценка репутации"}
 			table.addPlainRow("VPS Lens", score)
 			for _, penalty := range ipcheck.Penalties(bench) {
 				table.addPlainRow(fmt.Sprintf("−%d", penalty.Points), penalty.Text)
 			}
 			card.addTable(table)
-			start := len(card.tables)
 			if item.SourceError != "" {
-				smtp := reportTable{title: item.Address + " · Исходящий SMTP · TCP 25"}
+				smtp := reportTable{title: "Исходящий SMTP · TCP 25"}
 				smtp.addPlainRow("Пропущено", item.SourceError)
 				card.addTable(smtp)
 				continue
@@ -347,15 +346,16 @@ func catalogAssignedIPs(ctx context.Context, options catalogOptions, update prog
 				network = "tcp6"
 			}
 			var plain strings.Builder
-			writeCatalogSMTP(smtpCtx, &plain, network, &card)
+			writeCatalogSMTP(smtpCtx, &plain, network, card)
 			closeConnections()
-			card.tables[start].title = item.Address + " · " + card.tables[start].title
 		}
 	}
+	cards = append(cards, ipAddressSummary(result.Addresses))
 	if options.view != nil {
-		options.view.tables = append(options.view.tables, card.tables...)
+		options.view.sections = append(options.view.sections, cards...)
 	}
-	output := strings.Join((textDisplay{}).lines(card.lines(100)), "\n")
+	group := reportCard{sections: cards}
+	output := strings.Join(group.render(textDisplay{}, 100), "\n")
 	if result.Error != "" {
 		return output, errors.New(result.Error)
 	}

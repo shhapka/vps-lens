@@ -55,47 +55,10 @@ func attachReferenceTables(r report, cards *[4]reportCard) {
 		cards[2].addBenchmarks((&testedreport.Report{Net: bench}).Tables()...)
 	}
 	if len(r.IP.Addresses) > 0 {
-		addAddressIPTables(&cards[3], r.IP.Addresses)
+		cards[3].rows = []reportField{{"Адресов в отчёте", fmt.Sprint(len(r.IP.Addresses))}}
+		cards[3].sections = append(ipAddressCards(r.IP.Addresses), ipAddressSummary(r.IP.Addresses))
 	} else if bench := r.IP.Benchmark; bench != nil {
 		cards[3].addBenchmarks((&testedreport.Report{IP: bench}).Tables()...)
-	}
-}
-
-func addAddressIPTables(card *reportCard, addresses []addressIPReport) {
-	card.rows = nil
-	overview := reportTable{title: "Исходящие IP", headers: []string{"Адрес в Linux", "Внешний IP", "Результат"}}
-	for _, item := range addresses {
-		source, observed := item.SourceIP, item.ObservedIP
-		status := reportSpan{"Адрес совпадает", ansiSuccess}
-		if source == "" {
-			source = "Выход по умолчанию"
-			status = reportSpan{"Обнаружен извне", ansiMeasure}
-		}
-		if item.SourceError != "" {
-			status = reportSpan{item.SourceError, ansiPartial}
-		}
-		if observed == "" {
-			observed = "—"
-		}
-		overview.addRow(reportSpan{text: source}, reportSpan{observed, ansiMeasure}, status)
-	}
-	card.addTable(overview)
-	for _, item := range addresses {
-		if item.Benchmark == nil {
-			continue
-		}
-		var details reportCard
-		appendIPDetails(&details, item.Family, &item.ipProbe)
-		routing := reportTable{title: item.Address + " · PTR и маршрут"}
-		for _, row := range details.rows {
-			routing.addPlainRow(row.label, row.value)
-		}
-		card.addTable(routing)
-		start := len(card.tables)
-		card.addBenchmarks((&testedreport.Report{IP: item.Benchmark}).Tables()...)
-		for i := start; i < len(card.tables); i++ {
-			card.tables[i].title = item.Address + " · " + card.tables[i].title
-		}
 	}
 }
 

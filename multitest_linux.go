@@ -191,7 +191,7 @@ func (item catalogResult) card() reportCard {
 	card.title = item.Name
 	card.badge = item.badge()
 	card.problem = item.Reason
-	if card.body == "" && len(card.tables) == 0 && len(card.metrics) == 0 && len(card.rows) == 0 {
+	if card.body == "" && len(card.tables) == 0 && len(card.metrics) == 0 && len(card.rows) == 0 && len(card.sections) == 0 {
 		card.body = item.Output
 	}
 	return card
