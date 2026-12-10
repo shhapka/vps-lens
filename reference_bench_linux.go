@@ -186,6 +186,9 @@ func skippedMirrorReason(ping netbench.Ping) string {
 }
 
 func checkBenchmarkIP(ctx context.Context, full bool, dpi string, update progressUpdate) ipResult {
+	if sources := assignedPublicIPs(); len(sources) > 1 {
+		return checkAssignedIPs(ctx, sources, testedip.Options{Full: full, DPI: dpi}, update)
+	}
 	bench := testedip.Run(ctx, testedip.Options{Full: full, DPI: dpi, Progress: update.phase})
 	ipv4 := ipProbe{Target: "ipify", Address: bench.IPv4, Family: "IPv4"}
 	ipv6 := ipProbe{Target: "ipify", Address: bench.IPv6, Family: "IPv6"}

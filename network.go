@@ -51,9 +51,10 @@ type ipProbe struct {
 
 type ipResult struct {
 	ipProbe
-	IPv4      *ipProbe         `json:"ipv4,omitempty"`
-	IPv6      *ipProbe         `json:"ipv6,omitempty"`
-	Benchmark *testedip.Result `json:"benchmarks,omitempty"`
+	IPv4      *ipProbe          `json:"ipv4,omitempty"`
+	IPv6      *ipProbe          `json:"ipv6,omitempty"`
+	Benchmark *testedip.Result  `json:"benchmarks,omitempty"`
+	Addresses []addressIPReport `json:"addresses,omitempty"`
 }
 
 func checkNetwork(ctx context.Context, target *url.URL) networkResult {

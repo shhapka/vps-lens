@@ -12,27 +12,57 @@ import (
 
 // Options controls the IP section.
 type Options struct {
-	Full         bool
-	DPI          string // auto (only for RU IPs), on, off
-	SkipServices bool
-	Progress     func(string)
+	Full           bool
+	DPI            string // auto (only for RU IPs), on, off
+	SkipServices   bool
+	SkipGeo        bool
+	SkipReputation bool
+	Progress       func(string)
 }
 
 // Run collects identity, geolocation, flags, service regions, DNSBL and (optionally) DPI.
 func Run(ctx context.Context, o Options) *Result {
-	p := o.Progress
-	if p == nil {
-		p = func(string) {}
+	if o.Progress != nil {
+		o.Progress("public IPv4/IPv6")
 	}
 	r := &Result{}
-	p("public IPv4/IPv6")
-	r.IPv4, r.IPv6 = publicIPs(ctx)
+	r.IPv4, r.IPv6 = PublicIPs(ctx)
 	if r.IPv4 == "" && r.IPv6 == "" {
 		r.Notes = append(r.Notes, "no public IP detected (offline?)")
 		return r
 	}
+	return inspect(ctx, ctx, o, r, "")
+}
+
+// RunAddress looks up the named address and attributes service probes only when
+// the external address observed on a bound connection matches it.
+func RunAddress(ctx context.Context, o Options, address netip.Addr, bind bool) (*Result, netip.Addr) {
+	r := &Result{}
+	if address.Is4() {
+		r.IPv4 = address.String()
+	} else {
+		r.IPv6 = address.String()
+	}
+	serviceCtx, observed := ctx, address
+	if bind {
+		var closeConnections func()
+		serviceCtx, closeConnections = WithSource(ctx, address)
+		defer closeConnections()
+		observed = PublicAddress(serviceCtx, address.Is6())
+	}
+	if observed != address {
+		o.SkipServices, o.DPI = true, "off"
+	}
+	return inspect(ctx, serviceCtx, o, r, address.String()), observed
+}
+
+func inspect(ctx, serviceCtx context.Context, o Options, r *Result, geoAddress string) *Result {
 	if ctx.Err() != nil {
 		return r
+	}
+	p := o.Progress
+	if p == nil {
+		p = func(string) {}
 	}
 
 	if o.SkipServices {
@@ -43,33 +73,41 @@ func Run(ctx context.Context, o Options) *Result {
 	var wg sync.WaitGroup
 	var dtihEntries []dtihEntry
 	var dtihErr error
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		c, cancel := context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-		dtihEntries, dtihErr = FetchDTIH(c)
-	}()
 	ipv6 := r.IPv4 == ""
-	wg.Go(func() {
-		r.Geo = collectGeo(withIPv6(ctx, ipv6), "", o.Full)
-	})
-	if !o.SkipServices {
+	if !o.SkipGeo {
 		wg.Go(func() {
-			r.Services = ProbeServices(ctx, ipv6, o.Full)
+			r.Geo = collectGeo(withIPv6(ctx, ipv6), geoAddress, o.Full)
 		})
 	}
-	// rDNS + DNSBL
-	if r.IPv4 != "" {
+	if !o.SkipServices {
+		wg.Go(func() {
+			r.Services = ProbeServices(serviceCtx, ipv6, o.Full)
+		})
+	}
+	// PTR supports both families. The configured DNSBLs take IPv4 queries.
+	if !o.SkipReputation {
+		wg.Go(func() {
+			c, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			dtihEntries, dtihErr = dtihForRun(c)
+		})
+	}
+	if !o.SkipReputation && (!ipv6 || geoAddress != "") {
+		lookupAddress := r.IPv4
+		if ipv6 {
+			lookupAddress = r.IPv6
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			c, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			if names, err := net.DefaultResolver.LookupAddr(c, r.IPv4); err == nil && len(names) > 0 {
+			if names, err := net.DefaultResolver.LookupAddr(c, lookupAddress); err == nil && len(names) > 0 {
 				r.RDNS = strings.TrimSuffix(names[0], ".")
 			}
 		}()
+	}
+	if !o.SkipReputation && r.IPv4 != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -105,7 +143,7 @@ func Run(ctx context.Context, o Options) *Result {
 	}
 	if reason != "" && ctx.Err() == nil {
 		p("DPI / censorship probes")
-		r.DPI = RunDPI(ctx, reason, o.Full)
+		r.DPI = RunDPI(serviceCtx, reason, o.Full)
 	}
 	r.Score, r.Notes = Score(r)
 	if r.DPI != nil && r.DPI.Verdict != "none" {
@@ -230,47 +268,65 @@ func ProbeServices(ctx context.Context, ipv6, full bool) []Service {
 	return result
 }
 
-// publicIPs asks Cloudflare's trace endpoint over IPv4 and IPv6 separately.
-func publicIPs(ctx context.Context) (v4, v6 string) {
+// PublicIPs discovers the default public egress of both address families.
+func PublicIPs(ctx context.Context) (v4, v6 string) {
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		c, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		for _, u := range []string{"https://1.1.1.1/cdn-cgi/trace", "https://www.cloudflare.com/cdn-cgi/trace"} {
-			if r, err := fetch(c, u, reqOpt{}); err == nil && r.Status == 200 {
-				if ip := ParseTrace(r.Body)["ip"]; net.ParseIP(ip) != nil {
-					v4 = ip
-					return
-				}
-			}
+	wg.Go(func() {
+		if address := PublicAddress(ctx, false); address.IsValid() {
+			v4 = address.String()
 		}
-		if r, err := fetch(c, "https://api.ipify.org", reqOpt{}); err == nil {
-			if ip := strings.TrimSpace(r.Body); net.ParseIP(ip) != nil {
-				v4 = ip
-			}
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		c, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		trace, stopTrace := context.WithTimeout(c, 2500*time.Millisecond)
-		r, err := fetch(trace, "https://[2606:4700:4700::1111]/cdn-cgi/trace", reqOpt{v6: true})
-		stopTrace()
-		if err == nil && r.Status == 200 {
-			if ip := ParseTrace(r.Body)["ip"]; net.ParseIP(ip) != nil && net.ParseIP(ip).To4() == nil {
-				v6 = ip
-				return
-			}
-		}
-		if r, err := fetch(c, "https://api6.ipify.org", reqOpt{v6: true}); err == nil && r.Status == 200 {
-			if ip := net.ParseIP(strings.TrimSpace(r.Body)); ip != nil && ip.To4() == nil {
-				v6 = ip.String()
-			}
-		}
-	}()
+	})
+	if address := PublicAddress(ctx, true); address.IsValid() {
+		v6 = address.String()
+	}
 	wg.Wait()
 	return
+}
+
+// PublicAddress uses the same clients as service probes, including any binding.
+func PublicAddress(ctx context.Context, ipv6 bool) netip.Addr {
+	urls := []string{"https://1.1.1.1/cdn-cgi/trace", "https://www.cloudflare.com/cdn-cgi/trace", "https://api.ipify.org"}
+	if ipv6 {
+		urls = []string{"https://[2606:4700:4700::1111]/cdn-cgi/trace", "https://api6.ipify.org"}
+	}
+	for _, url := range urls {
+		probe, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		reply, err := fetch(probe, url, reqOpt{v6: ipv6, limit: 4096})
+		cancel()
+		if err != nil || reply.Status != 200 {
+			continue
+		}
+		value := strings.TrimSpace(reply.Body)
+		if strings.HasSuffix(url, "/cdn-cgi/trace") {
+			value = ParseTrace(value)["ip"]
+		}
+		if address, err := netip.ParseAddr(value); err == nil {
+			address = address.Unmap()
+			if address.Zone() == "" && address.Is6() == ipv6 && address.IsGlobalUnicast() && !address.IsPrivate() {
+				return address
+			}
+		}
+	}
+	return netip.Addr{}
+}
+
+type dtihRunKey struct{}
+
+type dtihRun struct {
+	once    sync.Once
+	entries []dtihEntry
+	err     error
+}
+
+// ShareDTIH lets checks in this run reuse the public reputation dataset.
+func ShareDTIH(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dtihRunKey{}, &dtihRun{})
+}
+
+func dtihForRun(ctx context.Context) ([]dtihEntry, error) {
+	if run, ok := ctx.Value(dtihRunKey{}).(*dtihRun); ok {
+		run.once.Do(func() { run.entries, run.err = FetchDTIH(ctx) })
+		return run.entries, run.err
+	}
+	return FetchDTIH(ctx)
 }

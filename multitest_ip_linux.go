@@ -15,10 +15,16 @@ import (
 )
 
 func checkCatalogIPRegion(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
+	if len(options.ipSources) > 1 {
+		return catalogAssignedIPs(ctx, options, update, ipcheck.Options{Full: true, DPI: "off", SkipReputation: true})
+	}
 	return catalogIPServices(ctx, update, true, options.view)
 }
 
 func checkCatalogIPAccess(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
+	if len(options.ipSources) > 1 {
+		return catalogAssignedIPs(ctx, options, update, ipcheck.Options{Full: true, DPI: "off", SkipGeo: true, SkipReputation: true})
+	}
 	return catalogIPServices(ctx, update, false, options.view)
 }
 
@@ -218,6 +224,9 @@ func writeCatalogServices(output *strings.Builder, services []ipcheck.Service, v
 }
 
 func checkCatalogIPQuality(ctx context.Context, options catalogOptions, update progressUpdate) (string, error) {
+	if len(options.ipSources) > 1 {
+		return catalogAssignedIPs(ctx, options, update, ipcheck.Options{Full: true, DPI: "off", SkipServices: true})
+	}
 	update.phase("Публичные адреса, геобазы и репутация")
 	result := ipcheck.Run(ctx, ipcheck.Options{Full: true, DPI: "off", SkipServices: true})
 	var output strings.Builder
@@ -297,6 +306,60 @@ func checkCatalogIPQuality(ctx context.Context, options catalogOptions, update p
 		return output.String(), errors.New("данные о репутации и геолокации не получены")
 	}
 	return output.String(), nil
+}
+
+func catalogAssignedIPs(ctx context.Context, options catalogOptions, update progressUpdate, probes ipcheck.Options) (string, error) {
+	result := checkAssignedIPs(ctx, options.ipSources, probes, update)
+	var card reportCard
+	addAddressIPTables(&card, result.Addresses)
+	if !probes.SkipReputation {
+		for _, item := range result.Addresses {
+			if item.Benchmark == nil || ctx.Err() != nil {
+				continue
+			}
+			bench := item.Benchmark
+			score := "Недостаточно данных"
+			_, votes, _ := ipcheck.Consensus(bench.Geo)
+			if len(votes) > 0 || (bench.DNSBL != nil && bench.DNSBL.Checked > bench.DNSBL.Errors) || (bench.DTIH != nil && bench.DTIH.TotalEntries > 0) {
+				score = fmt.Sprintf("%d / 100", bench.Score)
+			}
+			table := reportTable{title: item.Address + " · Оценка репутации"}
+			table.addPlainRow("VPS Lens", score)
+			for _, penalty := range ipcheck.Penalties(bench) {
+				table.addPlainRow(fmt.Sprintf("−%d", penalty.Points), penalty.Text)
+			}
+			card.addTable(table)
+			start := len(card.tables)
+			if item.SourceError != "" {
+				smtp := reportTable{title: item.Address + " · Исходящий SMTP · TCP 25"}
+				smtp.addPlainRow("Пропущено", item.SourceError)
+				card.addTable(smtp)
+				continue
+			}
+			update.phase("Исходящий TCP-порт 25 · " + item.Address)
+			smtpCtx := ctx
+			closeConnections := func() {}
+			if item.SourceIP != "" {
+				smtpCtx, closeConnections = ipcheck.WithSource(ctx, netip.MustParseAddr(item.SourceIP))
+			}
+			network := "tcp4"
+			if item.Family == "IPv6" {
+				network = "tcp6"
+			}
+			var plain strings.Builder
+			writeCatalogSMTP(smtpCtx, &plain, network, &card)
+			closeConnections()
+			card.tables[start].title = item.Address + " · " + card.tables[start].title
+		}
+	}
+	if options.view != nil {
+		options.view.tables = append(options.view.tables, card.tables...)
+	}
+	output := strings.Join((textDisplay{}).lines(card.lines(100)), "\n")
+	if result.Error != "" {
+		return output, errors.New(result.Error)
+	}
+	return output, ctx.Err()
 }
 
 func writeCatalogDNSBL(output *strings.Builder, result *ipcheck.DNSBL, view *reportCard) int {
@@ -397,9 +460,8 @@ func catalogSMTPProbe(ctx context.Context, domain, network string) reportSpan {
 	var failures []string
 	for _, host := range mail[:min(2, len(mail))] {
 		name := strings.TrimSuffix(host.Host, ".")
-		dialer := net.Dialer{Timeout: 2 * time.Second}
 		start := time.Now()
-		conn, err := dialer.DialContext(query, network, net.JoinHostPort(name, "25"))
+		conn, err := ipcheck.DialFromSource(query, network, net.JoinHostPort(name, "25"), 2*time.Second)
 		if err == nil {
 			conn.Close()
 			return reportSpan{fmt.Sprintf("%s · TCP доступен · %.1f мс", name, milliseconds(time.Since(start))), ansiSuccess}

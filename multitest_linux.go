@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ type catalogOptions struct {
 	sshPort       int
 	yabsGeekbench bool
 	view          *reportCard
+	ipSources     []netip.Addr
 }
 
 type catalogCheck func(context.Context, catalogOptions, progressUpdate) (string, error)
@@ -158,7 +160,15 @@ func executeCatalogTest(ctx context.Context, test catalogTest, options catalogOp
 		return item
 	}
 	start := time.Now()
-	testCtx, cancel := context.WithTimeout(ctx, test.timeout)
+	timeout := test.timeout
+	switch test.id {
+	case "ip-region", "ip-check-place", "ipquality":
+		options.ipSources = assignedPublicIPs()
+		if len(options.ipSources) > 1 {
+			timeout *= time.Duration(len(options.ipSources) + 2)
+		}
+	}
+	testCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	options.view = &item.view
 	output, err := test.check(testCtx, options, update)

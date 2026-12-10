@@ -19,7 +19,7 @@ import (
 	"github.com/shhapka/vps-lens/internal/tested/sysinfo"
 )
 
-const version = "0.4.2"
+const version = "0.4.3"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -184,7 +184,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 			}
 			result.IP = checkBenchmarkIP(ctx, plan.full, mode, update)
 		}
-		if plan.full && result.IP.Error == "" {
+		if plan.full && (result.IP.Error == "" || len(result.IP.Addresses) > 0) {
 			update.phase("PTR, префиксы и ASN")
 			enrichIP(ctx, &result.IP, net.DefaultResolver)
 		}

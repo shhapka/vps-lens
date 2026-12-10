@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -22,7 +23,10 @@ type resp struct {
 }
 
 func newClient(network string, follow bool) *http.Client {
-	d := &net.Dialer{Timeout: 6 * time.Second}
+	return dialClient(network, follow, &net.Dialer{Timeout: 6 * time.Second})
+}
+
+func dialClient(network string, follow bool, d *net.Dialer) *http.Client {
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -49,6 +53,39 @@ var (
 )
 
 type ipv6RequestKey struct{}
+
+type sourceRequestKey struct{}
+
+type sourceConnection struct {
+	network            string
+	address            *net.TCPAddr
+	follow, noRedirect *http.Client
+}
+
+// WithSource confines outbound TCP probes in the returned context to this address.
+func WithSource(ctx context.Context, address netip.Addr) (context.Context, func()) {
+	address = address.Unmap()
+	network := "tcp4"
+	if address.Is6() {
+		network = "tcp6"
+	}
+	local := net.TCPAddrFromAddrPort(netip.AddrPortFrom(address, 0))
+	dialer := &net.Dialer{Timeout: 6 * time.Second, LocalAddr: local}
+	source := &sourceConnection{network, local, dialClient(network, true, dialer), dialClient(network, false, dialer)}
+	return context.WithValue(ctx, sourceRequestKey{}, source), func() {
+		source.follow.CloseIdleConnections()
+		source.noRedirect.CloseIdleConnections()
+	}
+}
+
+func DialFromSource(ctx context.Context, defaultNetwork, address string, timeout time.Duration) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: timeout}
+	if source, ok := ctx.Value(sourceRequestKey{}).(*sourceConnection); ok {
+		dialer.LocalAddr = source.address
+		defaultNetwork = source.network
+	}
+	return dialer.DialContext(ctx, defaultNetwork, address)
+}
 
 func withIPv6(ctx context.Context, enabled bool) context.Context {
 	return context.WithValue(ctx, ipv6RequestKey{}, enabled)
@@ -88,17 +125,7 @@ func fetch(ctx context.Context, url string, o reqOpt) (*resp, error) {
 	for k, v := range o.headers {
 		req.Header.Set(k, v)
 	}
-	c := client4
-	if o.noRedir {
-		c = client4NoRedir
-	}
-	ipv6, _ := ctx.Value(ipv6RequestKey{}).(bool)
-	if o.v6 || ipv6 {
-		c = client6
-		if o.noRedir {
-			c = client6NoRedir
-		}
-	}
+	c := requestClient(ctx, o)
 	t := time.Now()
 	r, err := c.Do(req)
 	if err != nil {
@@ -111,6 +138,27 @@ func fetch(ctx context.Context, url string, o reqOpt) (*resp, error) {
 	}
 	b, _ := io.ReadAll(io.LimitReader(r.Body, lim))
 	return &resp{Status: r.StatusCode, Body: string(b), URL: r.Request.URL.String(), Header: r.Header, Ms: float64(time.Since(t).Microseconds()) / 1000}, nil
+}
+
+func requestClient(ctx context.Context, o reqOpt) *http.Client {
+	if source, ok := ctx.Value(sourceRequestKey{}).(*sourceConnection); ok {
+		if o.noRedir {
+			return source.noRedirect
+		}
+		return source.follow
+	}
+	c := client4
+	if o.noRedir {
+		c = client4NoRedir
+	}
+	ipv6, _ := ctx.Value(ipv6RequestKey{}).(bool)
+	if o.v6 || ipv6 {
+		c = client6
+		if o.noRedir {
+			c = client6NoRedir
+		}
+	}
+	return c
 }
 
 // ParseTrace parses Cloudflare /cdn-cgi/trace key=value output.

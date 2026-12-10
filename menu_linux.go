@@ -58,7 +58,7 @@ var testMenu = [...]menuTest{
 	{menuItem{"Процессор", "SHA-256, AES-GCM и решето простых чисел", "≈8–12 с"}, testPlan{only: testCPU}},
 	{menuItem{"Диск", "O_DIRECT, QD1 и QD16", "≈30–90 с"}, testPlan{only: testDisk, full: true}},
 	{menuItem{"Сеть", "19 зеркал, скорость и задержка под нагрузкой", "≈2–4 мин"}, testPlan{only: testNetwork, full: true}},
-	{menuItem{"Публичный IP", "Гео, ASN, DNSBL и доступность сервисов", "≈10–35 с"}, testPlan{only: testIP, full: true}},
+	{menuItem{"Публичный IP", "Гео, ASN, DNSBL и доступность сервисов", "≈10–35 с/IP"}, testPlan{only: testIP, full: true}},
 	{menuItem{"Длительный прогон", "Полный тест и мониторинг CPU и сети", "≈2 ч + прогон"}, testPlan{full: true, monitor: true}},
 }
 

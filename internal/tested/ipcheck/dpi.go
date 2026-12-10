@@ -51,8 +51,7 @@ const tcp16Want = 64 << 10
 func probeSNI(ctx context.Context, host string) DPIProbe {
 	p := DPIProbe{Name: host, Target: host + ":443", Kind: "sni"}
 	t := time.Now()
-	d := net.Dialer{Timeout: 5 * time.Second}
-	c, err := d.DialContext(ctx, "tcp4", host+":443")
+	c, err := DialFromSource(ctx, "tcp4", host+":443", 5*time.Second)
 	if err != nil {
 		p.Status, p.Detail = "blocked", "TCP: "+shortErr(err)
 		var de *net.DNSError
@@ -83,7 +82,7 @@ func probeTCP16(ctx context.Context, name, url string) DPIProbe {
 	req.Header.Set("User-Agent", "curl/8.5.0")
 	req.Header.Set("Accept-Encoding", "identity")
 	t := time.Now()
-	r, err := client4.Do(req)
+	r, err := requestClient(ctx, reqOpt{}).Do(req)
 	if err != nil {
 		p.Status, p.Detail = "error", shortErr(err)
 		return p
@@ -185,8 +184,7 @@ func mtprotoPing(ctx context.Context, dc int, addr string) (bool, error) {
 	enc.XORKeyStream(sealed, plain)
 	out := append(append([]byte{}, h[:56]...), sealed[56:]...)
 
-	d := net.Dialer{Timeout: 5 * time.Second}
-	c, err := d.DialContext(ctx, "tcp4", addr)
+	c, err := DialFromSource(ctx, "tcp4", addr, 5*time.Second)
 	if err != nil {
 		return false, err
 	}
@@ -230,9 +228,10 @@ func RunDPI(ctx context.Context, reason string, full bool) *DPI {
 		t := t
 		add(func() DPIProbe { return probeTCP16(ctx, t.Name, t.URL) })
 	}
-	for _, dc := range TelegramDCs {
-		dc := dc
-		add(func() DPIProbe { return probeMTProto(ctx, dc.DC, dc.IP) })
+	if source, ok := ctx.Value(sourceRequestKey{}).(*sourceConnection); !ok || source.network == "tcp4" {
+		for _, dc := range TelegramDCs {
+			add(func() DPIProbe { return probeMTProto(ctx, dc.DC, dc.IP) })
+		}
 	}
 	wg.Wait()
 	order := map[string]int{"sni": 0, "tcp16": 1, "mtproto": 2}

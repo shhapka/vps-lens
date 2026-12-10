@@ -33,6 +33,21 @@ type ipResolver interface {
 }
 
 func enrichIP(ctx context.Context, result *ipResult, resolver ipResolver) {
+	if len(result.Addresses) > 0 {
+		for i := range result.Addresses {
+			item := &result.Addresses[i]
+			if item.Benchmark == nil || ctx.Err() != nil {
+				continue
+			}
+			item.Details = lookupIPDetails(ctx, item.Address, resolver)
+			for _, probe := range []*ipProbe{result.IPv4, result.IPv6, &result.ipProbe} {
+				if probe != nil && probe.Address == item.Address {
+					probe.Details = item.Details
+				}
+			}
+		}
+		return
+	}
 	if result.IPv4 == nil && result.IPv6 == nil {
 		result.Details = lookupIPDetails(ctx, result.Address, resolver)
 		return
